@@ -24,6 +24,7 @@ import {
   Zap
 } from 'lucide-react';
 import { calculatePlayerAccumulatedStats, PlayerAccumulatedStats } from '../utils/playerStatsCalculator';
+import { hasUploadedBooks, countActiveBattersInTeam } from '../utils/scorebookUtils';
 import PlayerDetailModal from './PlayerDetailModal';
 
 interface LeadersProps {
@@ -44,31 +45,53 @@ export default function Leaders({ userProfile }: LeadersProps) {
   const [sortField, setSortField] = useState<string>('avg');
   const [sortAsc, setSortAsc] = useState<boolean>(false);
   const [selectedPlayerStats, setSelectedPlayerStats] = useState<PlayerAccumulatedStats | null>(null);
+  const [qualifyMinAB, setQualifyMinAB] = useState<boolean>(true);
+  const [detailedOnlyQualified, setDetailedOnlyQualified] = useState<boolean>(true);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     setLoading(true);
+    let teamsReady = false;
+    let playersReady = false;
+    let gamesReady = false;
+
+    const markReady = () => {
+      if (teamsReady && playersReady && gamesReady) {
+        setLoading(false);
+      }
+    };
+
     const teamsQuery = query(collection(db, 'teams'));
     const unsubscribeTeams = onSnapshot(teamsQuery, (snapshot) => {
       setTeams(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Team)));
+      teamsReady = true;
+      markReady();
     }, (error) => {
       console.error("Error fetching teams:", error);
+      teamsReady = true;
+      markReady();
     });
 
     const playersQuery = query(collection(db, 'players'));
     const unsubscribePlayers = onSnapshot(playersQuery, (snapshot) => {
       setPlayers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Player)));
+      playersReady = true;
+      markReady();
     }, (error) => {
       console.error("Error fetching players:", error);
+      playersReady = true;
+      markReady();
     });
 
     const gamesQuery = query(collection(db, 'games'));
     const unsubscribeGames = onSnapshot(gamesQuery, (snapshot) => {
       setGames(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Game)));
-      setLoading(false);
+      gamesReady = true;
+      markReady();
     }, (error) => {
       console.error("Error fetching games:", error);
-      setLoading(false);
+      gamesReady = true;
+      markReady();
     });
 
     return () => {
@@ -90,6 +113,136 @@ export default function Leaders({ userProfile }: LeadersProps) {
     return allPlayerStats.filter(s => teamIdsInCat.includes(s.player.teamId) || s.category === selectedCategory);
   }, [allPlayerStats, selectedCategory, teams]);
 
+  // Maximum completed games in the season (used for pitching IP threshold & fallback)
+  const maxCompletedGames = useMemo(() => {
+    const teamGameCounts: Record<string, number> = {};
+    const relevantGames = games.filter(g => g.status === 'completed' || g.boxScore);
+    relevantGames.forEach(g => {
+      if (g.homeTeamId) teamGameCounts[g.homeTeamId] = (teamGameCounts[g.homeTeamId] || 0) + 1;
+      if (g.awayTeamId) teamGameCounts[g.awayTeamId] = (teamGameCounts[g.awayTeamId] || 0) + 1;
+    });
+    const counts = Object.values(teamGameCounts);
+    return counts.length > 0 ? Math.max(...counts) : 0;
+  }, [games]);
+
+  // Format at-bat threshold cleanly (e.g. 12 for 8*1.5, 10.5 for 7*1.5)
+  const formatABThreshold = (val: number): string => {
+    return Number.isInteger(val) ? String(val) : val.toFixed(1);
+  };
+
+  // Qualification threshold for Batting Championship (AVG leader):
+  // Finds the latest jornada where scorebooks were uploaded and multiplies by 1.5
+  // (e.g. Jornada 8 -> 8 * 1.5 = 12 at-bats required). Falls back to max games with books if jornada is missing.
+  const battingQualificationInfo = useMemo(() => {
+    const teamCategoryById = new Map<string, string>();
+    teams.forEach(t => {
+      if (t.id && t.category) {
+        teamCategoryById.set(t.id, t.category);
+      }
+    });
+
+    const gameHasUploadedBook = (g: Game): boolean =>
+      hasUploadedBooks(g) || Boolean(g.boxScore?.teams?.some(t => countActiveBattersInTeam(t) > 0));
+
+    const parseJornadaNum = (val: unknown): number => {
+      if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+      const digits = String(val ?? '').replace(/\D/g, '');
+      const parsed = digits ? parseInt(digits, 10) : NaN;
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+
+    const computeForGames = (subset: Game[]) => {
+      const uploadedGames = subset.filter(gameHasUploadedBook);
+      const uploadedJornadas = uploadedGames
+        .map(g => parseJornadaNum(g.jornada))
+        .filter(j => j > 0);
+      const latestJornada = uploadedJornadas.length > 0 ? Math.max(...uploadedJornadas) : 0;
+
+      const teamBookCounts: Record<string, number> = {};
+      const countSource = uploadedGames.length > 0
+        ? uploadedGames
+        : subset.filter(g => g.status === 'completed' || Boolean(g.boxScore));
+      countSource.forEach(g => {
+        const hKey = g.homeTeamId || g.homeTeamName;
+        const aKey = g.awayTeamId || g.awayTeamName;
+        if (hKey) teamBookCounts[hKey] = (teamBookCounts[hKey] || 0) + 1;
+        if (aKey) teamBookCounts[aKey] = (teamBookCounts[aKey] || 0) + 1;
+      });
+      const counts = Object.values(teamBookCounts);
+      const maxTeamGames = counts.length > 0 ? Math.max(...counts) : 0;
+
+      const effectiveJornadas = latestJornada > 0 ? latestJornada : maxTeamGames;
+      const minAB = effectiveJornadas > 0 ? Number((effectiveJornadas * 1.5).toFixed(2)) : 1;
+
+      return { latestJornada, maxTeamGames, effectiveJornadas, minAB };
+    };
+
+    const byCategory: Record<string, { latestJornada: number; maxTeamGames: number; effectiveJornadas: number; minAB: number }> = {};
+    const allCats = new Set<string>(CATEGORIES);
+    teams.forEach(t => {
+      if (t.category) allCats.add(t.category);
+    });
+    games.forEach(g => {
+      if (g.category) allCats.add(g.category);
+    });
+
+    allCats.forEach(cat => {
+      const catGames = games.filter(
+        g =>
+          g.category === cat ||
+          teamCategoryById.get(g.homeTeamId) === cat ||
+          teamCategoryById.get(g.awayTeamId) === cat
+      );
+      byCategory[cat] = computeForGames(catGames);
+    });
+
+    const global = computeForGames(games);
+
+    if (selectedCategory !== 'Todas') {
+      const active = byCategory[selectedCategory] || { latestJornada: 0, maxTeamGames: 0, effectiveJornadas: 0, minAB: 1 };
+      return {
+        byCategory,
+        global,
+        active,
+        hasMixedCategories: false,
+        minJornada: active.effectiveJornadas,
+        maxJornada: active.effectiveJornadas,
+      };
+    }
+
+    const activeCatEntries = Object.values(byCategory).filter(c => c.effectiveJornadas > 0);
+    const uniqueThresholds = Array.from(new Set(activeCatEntries.map(c => c.minAB)));
+    const hasMixedCategories = uniqueThresholds.length > 1;
+    const minJornada = activeCatEntries.length > 0 ? Math.min(...activeCatEntries.map(c => c.effectiveJornadas)) : global.effectiveJornadas;
+    const maxJornada = activeCatEntries.length > 0 ? Math.max(...activeCatEntries.map(c => c.effectiveJornadas)) : global.effectiveJornadas;
+
+    return {
+      byCategory,
+      global,
+      active: global,
+      hasMixedCategories,
+      minJornada,
+      maxJornada,
+    };
+  }, [games, teams, selectedCategory]);
+
+  const getPlayerMinAB = (s: PlayerAccumulatedStats): number => {
+    if (selectedCategory !== 'Todas') {
+      return battingQualificationInfo.active.minAB;
+    }
+    const catInfo = battingQualificationInfo.byCategory[s.category];
+    if (catInfo && catInfo.effectiveJornadas > 0) {
+      return catInfo.minAB;
+    }
+    return battingQualificationInfo.global.minAB;
+  };
+
+  // Minimum innings pitched for ERA leader
+  const minPitchingIP = useMemo(() => {
+    if (maxCompletedGames >= 4) return 2.0;
+    return 1.0;
+  }, [maxCompletedGames]);
+
   // Department leaders helper
   const getDepartmentLeaders = (
     statKey: 'avg' | 'hr' | 'rbi' | 'hits' | 'wins' | 'era' | 'pitches',
@@ -97,20 +250,30 @@ export default function Leaders({ userProfile }: LeadersProps) {
   ): PlayerAccumulatedStats[] => {
     return [...categoryStats]
       .filter(s => {
-        if (statKey === 'avg') return s.atBats > 0 && s.hits > 0;
+        if (statKey === 'avg') {
+          if (qualifyMinAB) {
+            return s.atBats >= getPlayerMinAB(s) && s.hits > 0;
+          }
+          return s.atBats > 0 && s.hits > 0;
+        }
         if (statKey === 'hr') return s.homeRuns > 0;
         if (statKey === 'rbi') return s.rbis > 0;
         if (statKey === 'hits') return s.hits > 0;
         if (statKey === 'wins') return s.wins > 0;
-        if (statKey === 'era') return s.inningsPitched > 0;
+        if (statKey === 'era') {
+          if (qualifyMinAB) {
+            return s.inningsPitched >= minPitchingIP;
+          }
+          return s.inningsPitched > 0;
+        }
         if (statKey === 'pitches') return s.pitches > 0;
         return true;
       })
       .sort((a, b) => {
         if (statKey === 'avg') {
           if (b.battingAverage !== a.battingAverage) return b.battingAverage - a.battingAverage;
-          if (b.hits !== a.hits) return b.hits - a.hits;
-          return b.atBats - a.atBats;
+          if (b.atBats !== a.atBats) return b.atBats - a.atBats;
+          return b.hits - a.hits;
         }
         if (statKey === 'hits') {
           if (b.hits !== a.hits) return b.hits - a.hits;
@@ -147,9 +310,14 @@ export default function Leaders({ userProfile }: LeadersProps) {
 
     // Filter by detailed role type
     if (detailedFilter === 'batting') {
-      list = list.filter(s => s.atBats > 0 || s.hits > 0 || s.gamesPlayedCount > 0);
+      list = list.filter(s => s.atBats > 0 || s.hits > 0 || s.walks > 0 || s.runs > 0 || s.rbis > 0 || s.gamesPlayedCount > 0);
+      if (detailedOnlyQualified) {
+        list = list.filter(s => s.atBats >= getPlayerMinAB(s));
+      }
     } else if (detailedFilter === 'pitching') {
       list = list.filter(s => s.player.position === 'P' || s.pitches > 0 || s.wins > 0 || s.inningsPitched > 0);
+    } else if (detailedFilter === 'all' && detailedOnlyQualified) {
+      list = list.filter(s => s.atBats >= getPlayerMinAB(s));
     }
 
     // Search query
@@ -176,10 +344,16 @@ export default function Leaders({ userProfile }: LeadersProps) {
           valA = a.teamName;
           valB = b.teamName;
           return sortAsc ? valA.localeCompare(valB) : valB.localeCompare(valA);
-        case 'avg':
+        case 'avg': {
+          if (!sortAsc) {
+            const aQualified = a.atBats >= getPlayerMinAB(a) && a.hits > 0 ? 1 : 0;
+            const bQualified = b.atBats >= getPlayerMinAB(b) && b.hits > 0 ? 1 : 0;
+            if (bQualified !== aQualified) return bQualified - aQualified;
+          }
           valA = a.battingAverage;
           valB = b.battingAverage;
           break;
+        }
         case 'hr':
           valA = a.homeRuns;
           valB = b.homeRuns;
@@ -253,7 +427,7 @@ export default function Leaders({ userProfile }: LeadersProps) {
     });
 
     return list;
-  }, [categoryStats, detailedFilter, searchQuery, sortField, sortAsc]);
+  }, [categoryStats, detailedFilter, detailedOnlyQualified, battingQualificationInfo, selectedCategory, searchQuery, sortField, sortAsc]);
 
   const handleSort = (field: string) => {
     if (sortField === field) {
@@ -282,28 +456,44 @@ export default function Leaders({ userProfile }: LeadersProps) {
     leaders: PlayerAccumulatedStats[],
     statLabel: string,
     statFn: (s: PlayerAccumulatedStats) => string | number,
-    colorTheme: { bg: string; text: string; border: string; badge: string }
+    colorTheme: { bg: string; text: string; border: string; badge: string },
+    options?: {
+      subtitleBadge?: string;
+      subStatFn?: (s: PlayerAccumulatedStats) => string | number;
+      customToggle?: React.ReactNode;
+      emptyMessage?: string;
+    }
   ) => (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[2rem] overflow-hidden flex flex-col shadow-sm hover:shadow-xl transition-all group/card">
       <div className={`p-4 ${colorTheme.bg} border-b border-slate-100 dark:border-slate-800 flex items-center justify-between`}>
-        <div className="flex items-center gap-3">
-          <div className={`w-8 h-8 rounded-xl ${colorTheme.badge} flex items-center justify-center font-black`}>
+        <div className="flex items-center gap-3 min-w-0">
+          <div className={`w-8 h-8 rounded-xl ${colorTheme.badge} flex items-center justify-center font-black shrink-0`}>
             {icon}
           </div>
-          <h4 className="font-black uppercase tracking-[0.12em] text-xs text-slate-900 dark:text-white">
-            {title}
-          </h4>
+          <div className="min-w-0">
+            <h4 className="font-black uppercase tracking-[0.12em] text-xs text-slate-900 dark:text-white truncate">
+              {title}
+            </h4>
+            {options?.subtitleBadge && (
+              <span className="text-[9px] font-bold text-slate-500 dark:text-slate-400 block truncate">
+                {options.subtitleBadge}
+              </span>
+            )}
+          </div>
         </div>
-        <span className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${colorTheme.badge}`}>
-          {statLabel}
-        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {options?.customToggle}
+          <span className={`text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${colorTheme.badge}`}>
+            {statLabel}
+          </span>
+        </div>
       </div>
 
       <div className="flex-1 p-2 space-y-1">
         {leaders.length === 0 ? (
-          <div className="py-10 text-center m-2 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800">
+          <div className="py-10 px-4 text-center m-2 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800">
             <p className="text-slate-400 dark:text-slate-600 text-xs italic font-medium">
-              Sin datos registrados en partidos
+              {options?.emptyMessage || 'Sin datos registrados en partidos'}
             </p>
           </div>
         ) : (
@@ -331,7 +521,7 @@ export default function Leaders({ userProfile }: LeadersProps) {
                 <div className="min-w-0">
                   <div className="text-xs font-black text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 transition-colors uppercase tracking-tight truncate flex items-center gap-1.5">
                     <span className="truncate">{statItem.player.name}</span>
-                    <span className="text-[9px] px-1 py-0.2 bg-slate-100 dark:bg-slate-800 text-slate-500 rounded font-bold">
+                    <span className="text-[9px] px-1 py-0.2 bg-slate-100 dark:bg-slate-800 text-slate-500 rounded font-bold shrink-0">
                       {statItem.player.position || 'POS'}
                     </span>
                   </div>
@@ -345,9 +535,15 @@ export default function Leaders({ userProfile }: LeadersProps) {
                 <div className={`text-base font-black ${colorTheme.text} group-hover:scale-105 transition-transform`}>
                   {statFn(statItem)}
                 </div>
-                <div className="text-[8px] text-slate-400 dark:text-slate-600 font-black uppercase tracking-widest">
-                  {statLabel}
-                </div>
+                {options?.subStatFn ? (
+                  <div className="text-[9px] text-slate-400 dark:text-slate-500 font-bold whitespace-nowrap">
+                    {options.subStatFn(statItem)}
+                  </div>
+                ) : (
+                  <div className="text-[8px] text-slate-400 dark:text-slate-600 font-black uppercase tracking-widest">
+                    {statLabel}
+                  </div>
+                )}
               </div>
             </div>
           ))
@@ -361,9 +557,13 @@ export default function Leaders({ userProfile }: LeadersProps) {
             if (['wins', 'era', 'pitches'].includes(statLabel.toLowerCase()) || title.includes('Pitcheo') || title.includes('Efectividad') || title.includes('Lanzamientos') || title.includes('Ganados')) {
               setDetailedFilter('pitching');
               setSortField(statLabel === 'W' ? 'wins' : statLabel === 'ERA' ? 'era' : 'pitches');
+              setSortAsc(statLabel === 'ERA');
             } else {
               setDetailedFilter('batting');
-              setSortField(statLabel === 'AVG' ? 'avg' : statLabel === 'HR' ? 'hr' : statLabel === 'RBI' ? 'rbi' : 'hits');
+              const isAvgCard = statLabel === 'AVG';
+              setSortField(isAvgCard ? 'avg' : statLabel === 'HR' ? 'hr' : statLabel === 'RBI' ? 'rbi' : 'hits');
+              setSortAsc(false);
+              setDetailedOnlyQualified(isAvgCard ? qualifyMinAB : false);
             }
           }}
           className="text-[10px] font-black uppercase tracking-wider text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 inline-flex items-center gap-1 transition-colors cursor-pointer"
@@ -474,19 +674,59 @@ export default function Leaders({ userProfile }: LeadersProps) {
       {activeTab === 'leaders' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
           {/* 1. AVG */}
-          {renderDepartmentCard(
-            "Promedio de Bateo",
-            <Star className="w-4 h-4 text-indigo-600" />,
-            getDepartmentLeaders('avg'),
-            "AVG",
-            s => s.avgStr,
-            {
-              bg: 'bg-indigo-50/60 dark:bg-indigo-950/30',
-              text: 'text-indigo-600 dark:text-indigo-400',
-              border: 'border-indigo-200 dark:border-indigo-800',
-              badge: 'bg-indigo-600/10 text-indigo-600 dark:text-indigo-400'
-            }
-          )}
+          {(() => {
+            const { active, hasMixedCategories, minJornada, maxJornada } = battingQualificationInfo;
+            const minABLabel = formatABThreshold(active.minAB);
+            const subtitleText = !qualifyMinAB
+              ? 'Todos con hit (sin mínimo)'
+              : hasMixedCategories
+              ? `Mínimo 1.5 VB × jornada (J${minJornada}–J${maxJornada})`
+              : active.effectiveJornadas > 0
+              ? `Mínimo ${minABLabel} VB califica (J${active.effectiveJornadas} × 1.5)`
+              : `Mínimo ${minABLabel} VB califica`;
+            const toggleLabel = qualifyMinAB
+              ? hasMixedCategories
+                ? 'Mín. 1.5×J'
+                : `Mín. ${minABLabel} VB`
+              : 'Todos';
+            const toggleTitle = qualifyMinAB
+              ? `Ver todos los bateadores (incluso con menos de ${hasMixedCategories ? '1.5×J' : `${minABLabel} VB`})`
+              : `Filtrar solo bateadores calificados (${hasMixedCategories ? 'Mín. 1.5 VB por jornada' : `Mín. ${minABLabel} VB`})`;
+
+            return renderDepartmentCard(
+              "Promedio de Bateo",
+              <Star className="w-4 h-4 text-indigo-600" />,
+              getDepartmentLeaders('avg'),
+              "AVG",
+              s => s.avgStr,
+              {
+                bg: 'bg-indigo-50/60 dark:bg-indigo-950/30',
+                text: 'text-indigo-600 dark:text-indigo-400',
+                border: 'border-indigo-200 dark:border-indigo-800',
+                badge: 'bg-indigo-600/10 text-indigo-600 dark:text-indigo-400'
+              },
+              {
+                subtitleBadge: subtitleText,
+                subStatFn: s => `${s.hits} H en ${s.atBats} VB`,
+                emptyMessage: qualifyMinAB
+                  ? `Ningún bateador cumple aún con el mínimo de ${hasMixedCategories ? '1.5 VB por jornada' : `${minABLabel} VB`} para calificar`
+                  : 'Sin datos registrados en partidos',
+                customToggle: (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setQualifyMinAB(!qualifyMinAB);
+                    }}
+                    title={toggleTitle}
+                    className="px-2 py-0.5 rounded-lg text-[9px] font-black uppercase tracking-wider bg-white/80 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-600 hover:text-white transition-all cursor-pointer"
+                  >
+                    {toggleLabel}
+                  </button>
+                )
+              }
+            );
+          })()}
 
           {/* 2. Jonrones HR */}
           {renderDepartmentCard(
@@ -500,6 +740,9 @@ export default function Leaders({ userProfile }: LeadersProps) {
               text: 'text-purple-600 dark:text-purple-400',
               border: 'border-purple-200 dark:border-purple-800',
               badge: 'bg-purple-600/10 text-purple-600 dark:text-purple-400'
+            },
+            {
+              subStatFn: s => `${s.atBats} VB (${s.rbis} CI)`
             }
           )}
 
@@ -515,6 +758,9 @@ export default function Leaders({ userProfile }: LeadersProps) {
               text: 'text-emerald-600 dark:text-emerald-400',
               border: 'border-emerald-200 dark:border-emerald-800',
               badge: 'bg-emerald-600/10 text-emerald-600 dark:text-emerald-400'
+            },
+            {
+              subStatFn: s => `${s.hits} H (${s.homeRuns} HR)`
             }
           )}
 
@@ -530,6 +776,9 @@ export default function Leaders({ userProfile }: LeadersProps) {
               text: 'text-blue-600 dark:text-blue-400',
               border: 'border-blue-200 dark:border-blue-800',
               badge: 'bg-blue-600/10 text-blue-600 dark:text-blue-400'
+            },
+            {
+              subStatFn: s => `${s.atBats} VB (${s.avgStr})`
             }
           )}
 
@@ -545,6 +794,9 @@ export default function Leaders({ userProfile }: LeadersProps) {
               text: 'text-rose-600 dark:text-rose-400',
               border: 'border-rose-200 dark:border-rose-800',
               badge: 'bg-rose-600/10 text-rose-600 dark:text-rose-400'
+            },
+            {
+              subStatFn: s => `${s.losses} JP • ${s.eraStr} PCL`
             }
           )}
 
@@ -560,6 +812,10 @@ export default function Leaders({ userProfile }: LeadersProps) {
               text: 'text-amber-600 dark:text-amber-400',
               border: 'border-amber-200 dark:border-amber-800',
               badge: 'bg-amber-600/10 text-amber-600 dark:text-amber-400'
+            },
+            {
+              subtitleBadge: qualifyMinAB ? `Mínimo ${minPitchingIP.toFixed(1)} EL` : undefined,
+              subStatFn: s => `${s.inningsPitched.toFixed(1)} EL (${s.earnedRuns} CL)`
             }
           )}
 
@@ -575,6 +831,9 @@ export default function Leaders({ userProfile }: LeadersProps) {
               text: 'text-cyan-600 dark:text-cyan-400',
               border: 'border-cyan-200 dark:border-cyan-800',
               badge: 'bg-cyan-600/10 text-cyan-600 dark:text-cyan-400'
+            },
+            {
+              subStatFn: s => `${s.inningsPitched.toFixed(1)} EL`
             }
           )}
         </div>
@@ -631,18 +890,57 @@ export default function Leaders({ userProfile }: LeadersProps) {
               </button>
             </div>
 
-            {/* Search input */}
-            <div className="relative max-w-xs w-full">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Buscar por jugador o equipo..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-2xl pl-10 pr-4 py-2 text-xs font-bold text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600"
-              />
+            {/* Qualification Filter & Search input */}
+            <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-end">
+              {detailedFilter !== 'pitching' && (
+                <button
+                  type="button"
+                  onClick={() => setDetailedOnlyQualified(!detailedOnlyQualified)}
+                  title="Filtrar solo jugadores que cumplen con el mínimo de turnos al bat (1.5 × última jornada con libros)"
+                  className={`px-3.5 py-2 rounded-2xl text-[11px] font-black uppercase tracking-wider border transition-all cursor-pointer shrink-0 ${
+                    detailedOnlyQualified
+                      ? 'bg-indigo-600 border-indigo-600 text-white shadow-md shadow-indigo-600/20'
+                      : 'bg-slate-50 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-500'
+                  }`}
+                >
+                  {detailedOnlyQualified
+                    ? battingQualificationInfo.hasMixedCategories
+                      ? 'Solo Calificados (1.5×J) ✓'
+                      : `Solo Calificados (Mín. ${formatABThreshold(battingQualificationInfo.active.minAB)} VB) ✓`
+                    : 'Mostrando Todos (Ver Calificados)'}
+                </button>
+              )}
+
+              <div className="relative max-w-xs w-full sm:w-64">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Buscar por jugador o equipo..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-2xl pl-10 pr-4 py-2 text-xs font-bold text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-indigo-600"
+                />
+              </div>
             </div>
           </div>
+
+          {detailedFilter !== 'pitching' && detailedOnlyQualified && (
+            <div className="px-4 py-2.5 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-800/60 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-800 dark:text-indigo-200">
+              <span className="font-bold">
+                Filtro activo: solo bateadores calificados con al menos{' '}
+                {battingQualificationInfo.hasMixedCategories
+                  ? `1.5 VB por jornada (J${battingQualificationInfo.minJornada}–J${battingQualificationInfo.maxJornada})`
+                  : `${formatABThreshold(battingQualificationInfo.active.minAB)} VB (Jornada ${battingQualificationInfo.active.effectiveJornadas} × 1.5)`}.
+              </span>
+              <button
+                type="button"
+                onClick={() => setDetailedOnlyQualified(false)}
+                className="text-[11px] font-black uppercase tracking-wider text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
+              >
+                Incluir jugadores con menos turnos
+              </button>
+            </div>
+          )}
 
           {/* Table Container */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[2rem] overflow-hidden shadow-sm">
@@ -714,14 +1012,23 @@ export default function Leaders({ userProfile }: LeadersProps) {
                         <th
                           onClick={() => handleSort('atBats')}
                           className="py-3.5 px-3 text-center cursor-pointer hover:text-indigo-600 select-none"
+                          title="Turnos Oficiales al Bat"
                         >
                           VB {renderSortIcon('atBats')}
                         </th>
                         <th
                           onClick={() => handleSort('hits')}
                           className="py-3.5 px-3 text-center cursor-pointer hover:text-indigo-600 select-none"
+                          title="Hits Conectados"
                         >
                           H {renderSortIcon('hits')}
+                        </th>
+                        <th
+                          onClick={() => handleSort('avg')}
+                          className="py-3.5 px-3 text-center cursor-pointer hover:text-indigo-600 select-none bg-slate-200/60 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-black whitespace-nowrap"
+                          title="Hits vs Turnos al Bat (H / VB)"
+                        >
+                          H / VB
                         </th>
                         <th
                           onClick={() => handleSort('hr')}
@@ -775,8 +1082,17 @@ export default function Leaders({ userProfile }: LeadersProps) {
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredAndSortedStats.length === 0 ? (
                     <tr>
-                      <td colSpan={15} className="py-12 text-center text-slate-400 font-medium italic">
-                        No se encontraron jugadores que coincidan con los criterios seleccionados.
+                      <td colSpan={18} className="py-12 text-center text-slate-400 font-medium italic space-y-3">
+                        <p>No se encontraron jugadores que coincidan con los criterios seleccionados.</p>
+                        {detailedFilter !== 'pitching' && detailedOnlyQualified && (
+                          <button
+                            type="button"
+                            onClick={() => setDetailedOnlyQualified(false)}
+                            className="not-italic inline-flex items-center px-3.5 py-1.5 rounded-xl bg-indigo-600/10 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-600 hover:text-white text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer"
+                          >
+                            Incluir jugadores con menos turnos
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ) : (
@@ -849,8 +1165,14 @@ export default function Leaders({ userProfile }: LeadersProps) {
                             <td className="py-3 px-3 text-center font-bold">
                               {item.atBats}
                             </td>
-                            <td className="py-3 px-3 text-center font-bold">
+                            <td className="py-3 px-3 text-center font-bold text-blue-600 dark:text-blue-400">
                               {item.hits}
+                            </td>
+                            <td
+                              className="py-3 px-3 text-center font-black text-slate-800 dark:text-slate-100 bg-slate-50/80 dark:bg-slate-800/40 whitespace-nowrap tabular-nums"
+                              title={`${item.hits} Hits en ${item.atBats} Turnos al Bat`}
+                            >
+                              {item.hits} <span className="text-slate-400 font-bold">/</span> {item.atBats}
                             </td>
                             <td className="py-3 px-3 text-center font-black text-purple-600 dark:text-purple-400">
                               {item.homeRuns}
@@ -868,7 +1190,18 @@ export default function Leaders({ userProfile }: LeadersProps) {
                               {item.strikeouts}
                             </td>
                             <td className="py-3 px-3 text-center font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50/40 dark:bg-indigo-950/20 text-sm">
-                              {item.avgStr}
+                              <div>{item.avgStr}</div>
+                              <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {item.hits} H en {item.atBats} VB
+                              </div>
+                              {item.atBats > 0 && item.atBats < getPlayerMinAB(item) && (
+                                <span
+                                  title={`No califica al mínimo de ${formatABThreshold(getPlayerMinAB(item))} VB requeridos`}
+                                  className="block text-[9px] font-bold text-slate-400 dark:text-slate-500 leading-tight mt-0.5"
+                                >
+                                  No califica (&lt;{formatABThreshold(getPlayerMinAB(item))} VB)
+                                </span>
+                              )}
                             </td>
                             <td className="py-3 px-3 text-center text-slate-500 font-bold">
                               {item.obpStr}

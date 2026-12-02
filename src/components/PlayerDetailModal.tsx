@@ -453,8 +453,8 @@ export default function PlayerDetailModal({
                     <Target className="w-4 h-4 text-indigo-600" />
                     Resumen de Bateo
                   </h4>
-                  <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 rounded-full">
-                    AVG {stats.avgStr} • OBP {stats.obpStr} • SLG {stats.slgStr}
+                  <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 rounded-full">
+                    {stats.hits} H / {stats.atBats} VB • AVG {stats.avgStr} • OBP {stats.obpStr} • SLG {stats.slgStr}
                   </span>
                 </div>
                 <div className="overflow-x-auto">

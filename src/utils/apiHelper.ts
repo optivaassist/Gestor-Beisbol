@@ -46,7 +46,15 @@ export async function parseApiResponse<T = any>(
     if (status === 404) {
       throw new Error('El punto de acceso del servidor no fue encontrado (/api). Por favor verifica que el servidor esté activo.');
     }
-    throw new Error(`El servidor devolvió una respuesta no válida (código HTTP ${status}). Por favor recarga la página o intenta de nuevo.`);
+    const err = new Error(
+      status === 200
+        ? 'El servidor de alojamiento web (Vercel) respondió con la página principal en vez de ejecutar la API (/api).'
+        : `El servidor devolvió una respuesta no válida (código HTTP ${status}). Por favor recarga la página o intenta de nuevo.`
+    );
+    (err as any).isHtml = true;
+    (err as any).isSpaRewrite = true;
+    (err as any).status = status;
+    throw err;
   }
 
   // Attempt to parse JSON safely

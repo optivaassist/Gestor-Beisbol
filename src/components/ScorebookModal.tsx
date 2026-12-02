@@ -28,10 +28,14 @@ import {
   CheckCircle2,
   Award,
   ArrowLeftRight,
-  Ban
+  Ban,
+  Lock,
+  Unlock
 } from 'lucide-react';
-import { fetchTeamRoster, reconcileBoxScore, mergeBoxScores, processScorebookFile, cleanFirestoreData, loadScorebookFile, deleteGameScorebookFiles, hasUploadedBooks, getUploadedSheetsCount, normalizeStr } from '../utils/scorebookUtils';
+import { fetchTeamRoster, reconcileBoxScore, mergeBoxScores, processScorebookFile, cleanFirestoreData, loadScorebookFile, deleteGameScorebookFiles, hasUploadedBooks, getUploadedSheetsCount, normalizeStr, isSheetUploaded, resolveUploadedSheetTargets, buildSyncedScorebooks, countActiveBattersInTeam, saveScorebookFile, SheetKeyType, extractDroppedScorebookFile, detectScorebookFileKind, isScoreLocked, isTeamBoxScoreLocked, buildBoxScoreLocksMap } from '../utils/scorebookUtils';
 import { parseApiResponse } from '../utils/apiHelper';
+import ScoreChangeConfirmModal from './ScoreChangeConfirmModal';
+import BoxScoreLockConfirmModal from './BoxScoreLockConfirmModal';
 
 interface ScorebookModalProps {
   game: Game;
@@ -57,7 +61,21 @@ export default function ScorebookModal({
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [savingBoxScore, setSavingBoxScore] = useState(false);
-  const [activeTeamIdx, setActiveTeamIdx] = useState(0);
+  const [activeTeamIdx, setActiveTeamIdx] = useState(() => {
+    const teamsArr = game.boxScore?.teams;
+    if (!teamsArr || teamsArr.length <= 1) return 0;
+    const awayIdx = teamsArr.findIndex(t => t.teamType === 'away');
+    const homeIdx = teamsArr.findIndex(t => t.teamType === 'home');
+    if (
+      awayIdx !== -1 &&
+      homeIdx !== -1 &&
+      countActiveBattersInTeam(teamsArr[awayIdx]) === 0 &&
+      countActiveBattersInTeam(teamsArr[homeIdx]) > 0
+    ) {
+      return homeIdx;
+    }
+    return 0;
+  });
 
   // Local editable copy of box score
   const [editableBoxScore, setEditableBoxScore] = useState<GameBoxScoreData | null>(
@@ -66,8 +84,10 @@ export default function ScorebookModal({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [activeSheetKey, setActiveSheetKey] = useState<string>(() => {
-    if (game.scorebooks?.awayBatting) return 'awayBatting';
-    if (game.scorebooks?.homeBatting) return 'homeBatting';
+    if (isSheetUploaded(game, 'awayBatting')) return 'awayBatting';
+    if (isSheetUploaded(game, 'homeBatting')) return 'homeBatting';
+    if (isSheetUploaded(game, 'awayPitching')) return 'awayPitching';
+    if (isSheetUploaded(game, 'homePitching')) return 'homePitching';
     return 'default';
   });
   const [activeStatsTab, setActiveStatsTab] = useState<'batting' | 'pitching'>('batting');
@@ -88,6 +108,29 @@ export default function ScorebookModal({
   } | null>(null);
   const [adjustSuccessToast, setAdjustSuccessToast] = useState<string | null>(null);
   const [savingAdjust, setSavingAdjust] = useState(false);
+  const [pendingScoreConfirm, setPendingScoreConfirm] = useState<{
+    mode: 'change' | 'edit' | 'unlock';
+    proposedAway: number;
+    proposedHome: number;
+    reason?: string;
+    onConfirmed?: (finalAway: number, finalHome: number) => Promise<void> | void;
+  } | null>(null);
+  const [pendingBoxScoreLockConfirm, setPendingBoxScoreLockConfirm] = useState<{
+    mode: 'unlock' | 'overwrite_locked';
+    teamType: 'away' | 'home';
+    teamName: string;
+    lockedBy?: string;
+    reason?: string;
+    onConfirmed: () => Promise<void> | void;
+  } | null>(null);
+  const [savingBoxScoreLock, setSavingBoxScoreLock] = useState(false);
+
+  const getTeamLockState = (team?: TeamBoxScore | null): boolean => {
+    if (!team) return false;
+    const tType = team.teamType === 'home' ? 'home' : 'away';
+    if (typeof team.locked === 'boolean') return team.locked;
+    return isTeamBoxScoreLocked(game, tType, 'batting');
+  };
 
   // Official cédula team rosters for dropdown assignment
   const { teams } = useTeams();
@@ -107,6 +150,22 @@ export default function ScorebookModal({
         if (isMounted) {
           setHomeRoster(home);
           setAwayRoster(away);
+          const lockedMap = {
+            away: isTeamBoxScoreLocked(game, 'away', 'batting'),
+            home: isTeamBoxScoreLocked(game, 'home', 'batting'),
+          };
+          // Auto-reconcile unlocked teams only so locked Box Scores are NEVER modified
+          setEditableBoxScore(prev => {
+            if (!prev || !prev.teams) return prev;
+            return reconcileBoxScore(
+              prev,
+              game.homeTeamName,
+              game.awayTeamName,
+              home,
+              away,
+              lockedMap
+            );
+          });
         }
       } catch (err) {
         console.error('Error fetching rosters for ScorebookModal:', err);
@@ -189,13 +248,50 @@ export default function ScorebookModal({
   };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [dragActiveModal, setDragActiveModal] = useState(false);
+  const modalDragCounterRef = useRef(0);
 
-  // Synchronize when game prop changes
   useEffect(() => {
-    if (game.boxScore) {
+    if (!isJefe || !onUploadBook) return;
+    const preventWindowDrag = (e: DragEvent) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    };
+    const preventWindowDrop = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', preventWindowDrag);
+    window.addEventListener('drop', preventWindowDrop);
+    return () => {
+      window.removeEventListener('dragover', preventWindowDrag);
+      window.removeEventListener('drop', preventWindowDrop);
+    };
+  }, [isJefe, onUploadBook]);
+
+  const handleModalDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    modalDragCounterRef.current = 0;
+    setDragActiveModal(false);
+    if (!isJefe || !onUploadBook || isUploading) return;
+    const { file: droppedFile, error } = await extractDroppedScorebookFile(e.dataTransfer);
+    if (droppedFile) {
+      if (detectScorebookFileKind(droppedFile) === 'unsupported') {
+        setAnalysisError('Formato no compatible. Sube una imagen (JPG, PNG, WEBP), PDF o Excel.');
+        return;
+      }
+      await onUploadBook(game.id, droppedFile);
+    } else if (error) {
+      setAnalysisError(error);
+    }
+  };
+
+  // Synchronize when game prop changes (without clobbering active inline edit session)
+  useEffect(() => {
+    if (game.boxScore && !isEditing) {
       setEditableBoxScore(game.boxScore);
     }
-  }, [game.boxScore]);
+  }, [game.boxScore, isEditing]);
 
   // Load full scorebook file from dedicated subcollection
   useEffect(() => {
@@ -227,10 +323,39 @@ export default function ScorebookModal({
   const activeDocumentUrl = loadedFileUrl || (game.bookImageUrl && game.bookImageUrl.length > 5 ? game.bookImageUrl : null);
 
   // Trigger analysis with Gemini via /api/analyze-scorebook
-  const handleAnalyzeWithAI = async (customImage?: string) => {
+  const handleAnalyzeWithAI = async (customImage?: string, allowUnlockTarget: boolean = false) => {
     const targetImage = customImage || activeDocumentUrl;
     if (!targetImage) {
       setAnalysisError('No hay imagen o archivo cargado para analizar.');
+      return;
+    }
+
+    const activeSelectedTeamType: 'away' | 'home' =
+      activeSheetKey === 'homeBatting' || activeSheetKey === 'homePitching'
+        ? 'home'
+        : activeSheetKey === 'awayBatting' || activeSheetKey === 'awayPitching'
+        ? 'away'
+        : (editableBoxScore?.teams?.[activeTeamIdx]?.teamType === 'home' ? 'home' : 'away');
+
+    const activeBoxTeam = (editableBoxScore || game.boxScore)?.teams?.find(t => t.teamType === activeSelectedTeamType);
+    const activeTargetLocked = !allowUnlockTarget && Boolean(
+      activeBoxTeam?.locked || isTeamBoxScoreLocked(game, activeSelectedTeamType, 'batting')
+    );
+
+    if (activeTargetLocked) {
+      const targetName =
+        activeBoxTeam?.teamName ||
+        (activeSelectedTeamType === 'home' ? game.homeTeamName : game.awayTeamName);
+      setPendingBoxScoreLockConfirm({
+        mode: 'overwrite_locked',
+        teamType: activeSelectedTeamType,
+        teamName: targetName,
+        lockedBy: activeBoxTeam?.lockedBy,
+        reason: `El Box Score de ${targetName} tiene su candado cerrado (🔒) para que no se borre ni se sobrescriba. ¿Deseas abrir su candado para volver a analizarlo con IA? (El Box Score del otro equipo permanecerá intacto).`,
+        onConfirmed: async () => {
+          await handleAnalyzeWithAI(customImage, true);
+        },
+      });
       return;
     }
 
@@ -251,10 +376,13 @@ export default function ScorebookModal({
           ? 'home'
           : undefined;
 
-      const response = await fetch('/api/analyze-scorebook', {
+      const response = await fetch(`/api/analyze-scorebook?_t=${Date.now()}`, {
         method: 'POST',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'Pragma': 'no-cache',
         },
         body: JSON.stringify({
           image: targetImage,
@@ -280,6 +408,27 @@ export default function ScorebookModal({
         savePitcher: result.data.savePitcher?.name || undefined,
       };
 
+      const existingBoxSource = editableBoxScore || game.boxScore;
+      const lockedTeamsForMerge = {
+        away: (allowUnlockTarget && activeSelectedTeamType === 'away')
+          ? false
+          : isTeamBoxScoreLocked(game, 'away', 'batting') || Boolean(existingBoxSource?.teams?.find(t => t.teamType === 'away')?.locked),
+        home: (allowUnlockTarget && activeSelectedTeamType === 'home')
+          ? false
+          : isTeamBoxScoreLocked(game, 'home', 'batting') || Boolean(existingBoxSource?.teams?.find(t => t.teamType === 'home')?.locked),
+      };
+
+      // If user explicitly unlocked the target team to re-analyze, clear its locked flag on existing copy before merge
+      const baseExistingBox: GameBoxScoreData | null | undefined =
+        allowUnlockTarget && existingBoxSource?.teams
+          ? {
+              ...existingBoxSource,
+              teams: existingBoxSource.teams.map(t =>
+                t.teamType === activeSelectedTeamType ? { ...t, locked: false } : t
+              ),
+            }
+          : existingBoxSource;
+
       // Guaranteed reconciliation with 100% of cédula players
       boxScoreData = reconcileBoxScore(
         boxScoreData,
@@ -289,14 +438,79 @@ export default function ScorebookModal({
         awayRoster
       );
 
-      // Merge with existing box score so re-analyzing one sheet never wipes out the other team!
-      boxScoreData = mergeBoxScores(editableBoxScore || game.boxScore, boxScoreData, targetTeamType);
+      // Detect if the analyzed sheet belongs to the opposite team (inverted upload) or both teams
+      const requestedTeam: 'away' | 'home' = targetTeamType || 'away';
+      const requestedSheetKey: SheetKeyType = requestedTeam === 'home' ? 'homeBatting' : 'awayBatting';
+      const resolvedTargets = resolveUploadedSheetTargets({
+        category: 'batting',
+        requestedTeam,
+        extractedBoxScore: boxScoreData,
+        existingBoxScore: baseExistingBox,
+        lockedTeams: lockedTeamsForMerge,
+      });
+
+      // Merge with existing box score so re-analyzing one sheet NEVER overwrites locked or opposing teams!
+      boxScoreData = mergeBoxScores(
+        baseExistingBox,
+        boxScoreData,
+        resolvedTargets.mergeTargetTeam,
+        lockedTeamsForMerge
+      );
+
+      const nowIso = new Date().toISOString();
+      const uploaderName = userProfile?.displayName || userProfile?.email || 'Jefe de Categoría';
+      const syncedScorebooks = buildSyncedScorebooks({
+        existingScorebooks: game.scorebooks,
+        actualKeys: resolvedTargets.actualKeys,
+        requestedKey: requestedSheetKey,
+        wasInverted: resolvedTargets.wasInverted,
+        fileMeta: {
+          fileName: game.bookFileName || `libro_batting_${resolvedTargets.mergeTargetTeam || requestedTeam}`,
+          fileType: game.bookFileType || 'image',
+          uploadedAt: nowIso,
+          uploadedBy: uploaderName,
+        },
+        awayTeamName: game.awayTeamName,
+        homeTeamName: game.homeTeamName,
+        mergedBoxScore: boxScoreData,
+      });
+
+      if (resolvedTargets.wasInverted || resolvedTargets.detectedBothTeams) {
+        for (const actualKey of resolvedTargets.actualKeys) {
+          const actualTeamType = actualKey === 'homeBatting' ? 'home' : 'away';
+          const actualTeamName = actualTeamType === 'home' ? game.homeTeamName : game.awayTeamName;
+          await saveScorebookFile(game.id, actualKey, {
+            fileUrl: targetImage,
+            fileName: game.bookFileName || `libro_batting_${actualTeamType}`,
+            fileType: game.bookFileType || 'image',
+            uploadedAt: nowIso,
+            uploadedBy: uploaderName,
+            category: 'batting',
+            teamType: actualTeamType,
+            teamName: actualTeamName,
+          });
+        }
+      }
+
+      const updatedLocks = buildBoxScoreLocksMap(
+        boxScoreData,
+        game.pitchingBoxScore,
+        {
+          ...game.boxScoreLocks,
+          ...(allowUnlockTarget
+            ? { [`${activeSelectedTeamType}Batting`]: false }
+            : {}),
+        }
+      );
 
       const updatePayload: Record<string, any> = {
         boxScore: cleanFirestoreData(boxScoreData),
+        scorebooks: cleanFirestoreData(syncedScorebooks),
+        boxScoreLocks: cleanFirestoreData(updatedLocks),
       };
 
-      // 1. Final score extraction
+      // 1. Final score extraction (respecting score lock)
+      let proposedScore: { away: number; home: number } | null = null;
       const extScore = result.data.finalScore;
       if (
         extScore &&
@@ -305,19 +519,30 @@ export default function ScorebookModal({
         extScore.awayScore >= 0 &&
         extScore.homeScore >= 0
       ) {
-        updatePayload.score = {
+        proposedScore = {
           away: extScore.awayScore,
           home: extScore.homeScore,
         };
-        updatePayload.status = 'completed';
       } else if (boxScoreData.teams) {
         const awayT = boxScoreData.teams.find(t => t.teamType === 'away');
         const homeT = boxScoreData.teams.find(t => t.teamType === 'home');
         if (awayT && homeT && (awayT.totals?.r > 0 || homeT.totals?.r > 0)) {
-          updatePayload.score = {
+          proposedScore = {
             away: awayT.totals?.r || 0,
             home: homeT.totals?.r || 0,
           };
+        }
+      }
+
+      const wasLocked = isScoreLocked(game);
+      if (proposedScore) {
+        if (!wasLocked) {
+          updatePayload.score = proposedScore;
+          updatePayload.status = 'completed';
+          updatePayload.scoreLocked = true;
+          updatePayload.scoreLockedAt = nowIso;
+          updatePayload.scoreLockedBy = uploaderName;
+        } else {
           updatePayload.status = 'completed';
         }
       }
@@ -337,7 +562,40 @@ export default function ScorebookModal({
       // Save into Firestore under game
       await updateDoc(doc(db, 'games', game.id), cleanFirestoreData(updatePayload));
 
+      if (
+        wasLocked &&
+        proposedScore &&
+        (proposedScore.away !== (game.score?.away ?? 0) ||
+          proposedScore.home !== (game.score?.home ?? 0))
+      ) {
+        const pAway = proposedScore.away;
+        const pHome = proposedScore.home;
+        setPendingScoreConfirm({
+          mode: 'change',
+          proposedAway: pAway,
+          proposedHome: pHome,
+          reason: `El marcador oficial está bloqueado en ${game.score?.away ?? 0} - ${game.score?.home ?? 0}. El análisis del libro indica ${pAway} - ${pHome}. ¿Estás seguro de cambiar el score?`,
+          onConfirmed: async (a, h) => {
+            await updateDoc(doc(db, 'games', game.id), {
+              score: { away: a, home: h },
+              scoreLocked: true,
+              scoreLockedAt: new Date().toISOString(),
+              scoreLockedBy: uploaderName,
+            });
+          },
+        });
+      }
+
       setEditableBoxScore(boxScoreData);
+      if (resolvedTargets.wasInverted && resolvedTargets.actualKeys[0]) {
+        setActiveSheetKey(resolvedTargets.actualKeys[0]);
+        const targetIdx = boxScoreData.teams?.findIndex(
+          t => t.teamType === (resolvedTargets.actualKeys[0] === 'homeBatting' ? 'home' : 'away')
+        );
+        if (targetIdx !== undefined && targetIdx !== -1) {
+          setActiveTeamIdx(targetIdx);
+        }
+      }
       setViewMode('boxscore');
       setIsEditing(false);
     } catch (err: any) {
@@ -592,7 +850,128 @@ export default function ScorebookModal({
     setEditableBoxScore({ ...editableBoxScore, teams: newTeams });
   };
 
+  const sanitizeTeamBattersForSave = (team: TeamBoxScore): TeamBoxScore => {
+    const sanitizedBatters = team.batters.map(b => {
+      const isDnp =
+        String(b.battingLine || '').toLowerCase().includes('no jug') ||
+        b.battingLine === 'No jugó' ||
+        b.order === 0;
+
+      if (isDnp) {
+        return {
+          ...b,
+          battingLine: 'No jugó',
+          order: 0,
+          ab: 0,
+          h: 0,
+          r: 0,
+          rbi: 0,
+          bb: 0,
+          so: 0,
+          hr: 0,
+          avg: '.000',
+          extraNotes: '',
+        };
+      }
+      return b;
+    });
+    const updatedTeam = {
+      ...team,
+      batters: sanitizedBatters,
+    };
+    updatedTeam.totals = recalculateTeamTotals(updatedTeam);
+    return updatedTeam;
+  };
+
+  const applyTeamBoxScoreLock = async (teamIdx: number, locked: boolean) => {
+    if (!editableBoxScore || !editableBoxScore.teams?.[teamIdx]) return;
+    setSavingBoxScoreLock(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const actorName = userProfile?.displayName || userProfile?.email || 'Jefe de Categoría';
+      const updatedTeams = editableBoxScore.teams.map((t, idx) => {
+        if (idx !== teamIdx) return t;
+        const baseTeam = sanitizeTeamBattersForSave(t);
+        if (locked) {
+          return {
+            ...baseTeam,
+            locked: true,
+            lockedAt: nowIso,
+            lockedBy: actorName,
+          };
+        }
+        return {
+          ...baseTeam,
+          locked: false,
+          lockedAt: undefined,
+          lockedBy: undefined,
+        };
+      });
+
+      const targetTeam = updatedTeams[teamIdx];
+      const nextBoxScore: GameBoxScoreData = {
+        ...editableBoxScore,
+        teams: updatedTeams,
+        detectedAt: nowIso,
+        detectedBy: actorName,
+      };
+      const updatedLocks = buildBoxScoreLocksMap(nextBoxScore, game.pitchingBoxScore, game.boxScoreLocks);
+
+      await updateDoc(doc(db, 'games', game.id), cleanFirestoreData({
+        boxScore: nextBoxScore,
+        boxScoreLocks: updatedLocks,
+      }));
+
+      setEditableBoxScore(nextBoxScore);
+      if (locked) {
+        setIsEditing(false);
+        setAdjustSuccessToast(`🔒 Box Score de ${targetTeam.teamName} bloqueado. No se modificará al subir otros libros.`);
+      } else {
+        setAdjustSuccessToast(`🔓 Candado abierto para ${targetTeam.teamName}. Ya puedes editar su Box Score.`);
+      }
+      setTimeout(() => setAdjustSuccessToast(null), 4000);
+    } catch (err) {
+      console.error('Error toggling box score lock:', err);
+      handleFirestoreError(err, OperationType.UPDATE, `games/${game.id}`);
+    } finally {
+      setSavingBoxScoreLock(false);
+    }
+  };
+
+  const handleRequestUnlockTeam = (teamIdx: number, afterUnlock?: () => void) => {
+    const team = editableBoxScore?.teams?.[teamIdx];
+    if (!team) return;
+    const tType = team.teamType === 'home' ? 'home' : 'away';
+    setPendingBoxScoreLockConfirm({
+      mode: 'unlock',
+      teamType: tType,
+      teamName: team.teamName || (tType === 'home' ? game.homeTeamName : game.awayTeamName),
+      lockedBy: team.lockedBy,
+      onConfirmed: async () => {
+        await applyTeamBoxScoreLock(teamIdx, false);
+        if (afterUnlock) afterUnlock();
+      },
+    });
+  };
+
   const handleStartAdjusting = (teamIdx: number, batterIdx: number, batter: BoxScoreBatter) => {
+    const team = editableBoxScore?.teams?.[teamIdx];
+    if (getTeamLockState(team)) {
+      handleRequestUnlockTeam(teamIdx, () => {
+        setAdjustingModal({
+          teamIdx,
+          batterIdx,
+          batter: { ...batter },
+          originalIdentity: {
+            playerId: batter.playerId || '',
+            name: batter.name,
+            playerNumber: batter.playerNumber || '',
+            position: batter.position || '',
+          },
+        });
+      });
+      return;
+    }
     setAdjustingModal({
       teamIdx,
       batterIdx,
@@ -677,7 +1056,7 @@ export default function ScorebookModal({
     });
   };
 
-  const handleSaveBatterAdjustment = async () => {
+  const handleSaveBatterAdjustment = async (lockAfterSave: boolean = false) => {
     if (!adjustingModal || !editableBoxScore) return;
     setSavingAdjust(true);
     try {
@@ -725,7 +1104,12 @@ export default function ScorebookModal({
             normalizeStr(b.name) === normalizeStr(finalBatter.name))
       );
 
-      let successMessage = `¡Ajustes de ${finalBatter.name} guardados correctamente!`;
+      const nowIso = new Date().toISOString();
+      const actorName = userProfile?.displayName || userProfile?.email || 'Jefe de Categoría';
+
+      let successMessage = lockAfterSave
+        ? `¡Ajustes guardados y Box Score de ${targetTeam.teamName} bloqueado 🔒!`
+        : `¡Ajustes de ${finalBatter.name} guardados correctamente!`;
 
       if (otherIdx !== -1 && originalIdentity) {
         // AUTOMATIC PLAYER SWAP:
@@ -739,33 +1123,50 @@ export default function ScorebookModal({
           playerNumber: originalIdentity.playerNumber || '',
           position: originalIdentity.position || otherBatter.position || '',
         };
-        successMessage = `¡Intercambio realizado! ${finalBatter.name} y ${originalIdentity.name} intercambiaron posiciones conservando sus estadísticas.`;
+        successMessage = lockAfterSave
+          ? `¡Intercambio guardado y Box Score de ${targetTeam.teamName} bloqueado 🔒!`
+          : `¡Intercambio realizado! ${finalBatter.name} y ${originalIdentity.name} intercambiaron posiciones conservando sus estadísticas.`;
       }
 
       targetBatters[batterIdx] = finalBatter;
       targetTeam.batters = targetBatters;
       targetTeam.totals = recalculateTeamTotals(targetTeam);
+      if (lockAfterSave) {
+        targetTeam.locked = true;
+        targetTeam.lockedAt = nowIso;
+        targetTeam.lockedBy = actorName;
+      }
       newTeams[teamIdx] = targetTeam;
 
       const newBoxScoreData: GameBoxScoreData = {
         ...editableBoxScore,
         teams: newTeams,
-        detectedAt: new Date().toISOString(),
-        detectedBy: userProfile?.displayName || userProfile?.email || 'Jefe de Categoría',
+        detectedAt: nowIso,
+        detectedBy: actorName,
       };
 
       const awayT = newTeams.find(t => t.teamType === 'away');
       const homeT = newTeams.find(t => t.teamType === 'home');
       const updatePayload: Record<string, any> = {
         boxScore: cleanFirestoreData(newBoxScoreData),
+        boxScoreLocks: cleanFirestoreData(buildBoxScoreLocksMap(newBoxScoreData, game.pitchingBoxScore, game.boxScoreLocks)),
       };
 
+      const wasLockedAdj = isScoreLocked(game);
+      let proposedAdjScore: { away: number; home: number } | null = null;
       if (awayT && homeT) {
-        updatePayload.score = {
+        proposedAdjScore = {
           away: awayT.totals?.r || 0,
           home: homeT.totals?.r || 0,
         };
-        updatePayload.status = 'completed';
+        if (!wasLockedAdj) {
+          updatePayload.score = proposedAdjScore;
+          updatePayload.status = 'completed';
+          updatePayload.scoreLocked = true;
+          updatePayload.scoreLockedAt = nowIso;
+        } else {
+          updatePayload.status = 'completed';
+        }
       }
 
       await updateDoc(doc(db, 'games', game.id), cleanFirestoreData(updatePayload));
@@ -774,6 +1175,29 @@ export default function ScorebookModal({
       setAdjustingModal(null);
       setAdjustSuccessToast(successMessage);
       setTimeout(() => setAdjustSuccessToast(null), 4000);
+
+      if (
+        wasLockedAdj &&
+        proposedAdjScore &&
+        (proposedAdjScore.away !== (game.score?.away ?? 0) ||
+          proposedAdjScore.home !== (game.score?.home ?? 0))
+      ) {
+        const pAway = proposedAdjScore.away;
+        const pHome = proposedAdjScore.home;
+        setPendingScoreConfirm({
+          mode: 'change',
+          proposedAway: pAway,
+          proposedHome: pHome,
+          reason: `El marcador oficial está bloqueado en ${game.score?.away ?? 0} - ${game.score?.home ?? 0}. Con este ajuste el Box Score suma ${pAway} - ${pHome}. ¿Estás seguro de cambiar el score?`,
+          onConfirmed: async (a, h) => {
+            await updateDoc(doc(db, 'games', game.id), {
+              score: { away: a, home: h },
+              scoreLocked: true,
+              scoreLockedAt: new Date().toISOString(),
+            });
+          },
+        });
+      }
     } catch (err: any) {
       console.error('Error saving batter adjustment:', err);
       handleFirestoreError(err, OperationType.UPDATE, `games/${game.id}`);
@@ -786,58 +1210,84 @@ export default function ScorebookModal({
     if (!editableBoxScore) return;
     setSavingBoxScore(true);
     try {
-      // Ensure all teams and batters are sanitized (e.g. No jugó players strictly have 0 stats)
-      const sanitizedTeams = editableBoxScore.teams.map(team => {
-        const sanitizedBatters = team.batters.map(b => {
-          const isDnp = 
-            String(b.battingLine || '').toLowerCase().includes('no jug') || 
-            b.battingLine === 'No jugó' || 
-            b.order === 0;
-
-          if (isDnp) {
-            return {
-              ...b,
-              battingLine: 'No jugó',
-              order: 0,
-              ab: 0,
-              h: 0,
-              r: 0,
-              rbi: 0,
-              bb: 0,
-              so: 0,
-              hr: 0,
-              avg: '.000',
-              extraNotes: '',
-            };
-          }
-          return b;
-        });
-
-        const updatedTeam = {
-          ...team,
-          batters: sanitizedBatters,
-        };
-        updatedTeam.totals = recalculateTeamTotals(updatedTeam);
+      const nowIso = new Date().toISOString();
+      const actorName = userProfile?.displayName || userProfile?.email || 'Jefe de Categoría';
+      // Ensure all teams and batters are sanitized and lock the finished active team's Box Score
+      const sanitizedTeams = editableBoxScore.teams.map((team, idx) => {
+        const updatedTeam = sanitizeTeamBattersForSave(team);
+        if (idx === activeTeamIdx) {
+          return {
+            ...updatedTeam,
+            locked: true,
+            lockedAt: nowIso,
+            lockedBy: actorName,
+          };
+        }
         return updatedTeam;
       });
 
       const awayT = sanitizedTeams.find(t => t.teamType === 'away');
       const homeT = sanitizedTeams.find(t => t.teamType === 'home');
-      const updatePayload: Record<string, any> = {
-        boxScore: cleanFirestoreData({
-          ...editableBoxScore,
-          teams: sanitizedTeams,
-          detectedAt: new Date().toISOString(),
-          detectedBy: userProfile?.displayName || userProfile?.email || 'Jefe de Categoría',
-        }),
+      const mergedBoxObj: GameBoxScoreData = {
+        ...editableBoxScore,
+        teams: sanitizedTeams,
+        detectedAt: new Date().toISOString(),
+        detectedBy: userProfile?.displayName || userProfile?.email || 'Jefe de Categoría',
       };
-      // Keep game.score and status synchronized so «Partidos» section reflects final score
+      const updatePayload: Record<string, any> = {
+        boxScore: cleanFirestoreData(mergedBoxObj),
+        boxScoreLocks: cleanFirestoreData(buildBoxScoreLocksMap(mergedBoxObj, game.pitchingBoxScore, game.boxScoreLocks)),
+      };
+      const awayActive = countActiveBattersInTeam(awayT);
+      const homeActive = countActiveBattersInTeam(homeT);
+      if (awayActive > 0 || homeActive > 0) {
+        const existingSb = game.scorebooks || {};
+        const actualKeys: SheetKeyType[] = [];
+        if (awayActive > 0) actualKeys.push('awayBatting');
+        if (homeActive > 0) actualKeys.push('homeBatting');
+        const wasInverted =
+          (awayActive === 0 && homeActive > 0 && Boolean(existingSb.awayBatting) && !existingSb.homeBatting) ||
+          (homeActive === 0 && awayActive > 0 && Boolean(existingSb.homeBatting) && !existingSb.awayBatting);
+        const requestedKey: SheetKeyType =
+          awayActive === 0 && homeActive > 0 && Boolean(existingSb.awayBatting)
+            ? 'awayBatting'
+            : homeActive === 0 && awayActive > 0 && Boolean(existingSb.homeBatting)
+            ? 'homeBatting'
+            : actualKeys[0];
+        updatePayload.scorebooks = cleanFirestoreData(
+          buildSyncedScorebooks({
+            existingScorebooks: existingSb,
+            actualKeys,
+            requestedKey,
+            wasInverted,
+            fileMeta: {
+              fileName: game.bookFileName || 'box_score_manual',
+              fileType: game.bookFileType || 'image',
+              uploadedAt: game.bookUploadedAt || new Date().toISOString(),
+              uploadedBy: game.bookUploadedBy || userProfile?.displayName || userProfile?.email || 'Jefe de Categoría',
+            },
+            awayTeamName: game.awayTeamName,
+            homeTeamName: game.homeTeamName,
+            mergedBoxScore: mergedBoxObj,
+          })
+        );
+      }
+      // Keep game.score and status synchronized only if not locked, otherwise prompt before moving score
+      const wasLockedSave = isScoreLocked(game);
+      let proposedSaveScore: { away: number; home: number } | null = null;
       if (awayT && homeT && (awayT.totals?.r > 0 || homeT.totals?.r > 0)) {
-        updatePayload.score = {
+        proposedSaveScore = {
           away: awayT.totals.r,
           home: homeT.totals.r,
         };
-        updatePayload.status = 'completed';
+        if (!wasLockedSave) {
+          updatePayload.score = proposedSaveScore;
+          updatePayload.status = 'completed';
+          updatePayload.scoreLocked = true;
+          updatePayload.scoreLockedAt = new Date().toISOString();
+        } else {
+          updatePayload.status = 'completed';
+        }
       }
       if (editableBoxScore.winningPitcher && editableBoxScore.winningPitcher !== '-' && !editableBoxScore.winningPitcher.toLowerCase().includes('no ident')) {
         updatePayload.winningPitcher = editableBoxScore.winningPitcher;
@@ -846,11 +1296,34 @@ export default function ScorebookModal({
         updatePayload.losingPitcher = editableBoxScore.losingPitcher;
       }
       await updateDoc(doc(db, 'games', game.id), cleanFirestoreData(updatePayload));
-      setEditableBoxScore({
-        ...editableBoxScore,
-        teams: sanitizedTeams,
-      });
+      setEditableBoxScore(mergedBoxObj);
       setIsEditing(false);
+      const savedTeamName = sanitizedTeams[activeTeamIdx]?.teamName || 'Equipo';
+      setAdjustSuccessToast(`¡Box Score de ${savedTeamName} guardado y bloqueado 🔒!`);
+      setTimeout(() => setAdjustSuccessToast(null), 4000);
+
+      if (
+        wasLockedSave &&
+        proposedSaveScore &&
+        (proposedSaveScore.away !== (game.score?.away ?? 0) ||
+          proposedSaveScore.home !== (game.score?.home ?? 0))
+      ) {
+        const pAway = proposedSaveScore.away;
+        const pHome = proposedSaveScore.home;
+        setPendingScoreConfirm({
+          mode: 'change',
+          proposedAway: pAway,
+          proposedHome: pHome,
+          reason: `El marcador oficial está bloqueado en ${game.score?.away ?? 0} - ${game.score?.home ?? 0}. El Box Score guardado suma ${pAway} - ${pHome}. ¿Estás seguro de cambiar el score?`,
+          onConfirmed: async (a, h) => {
+            await updateDoc(doc(db, 'games', game.id), {
+              score: { away: a, home: h },
+              scoreLocked: true,
+              scoreLockedAt: new Date().toISOString(),
+            });
+          },
+        });
+      }
     } catch (err) {
       console.error('Error saving box score:', err);
       handleFirestoreError(err, OperationType.UPDATE, `games/${game.id}`);
@@ -1102,7 +1575,7 @@ export default function ScorebookModal({
 
         {/* Match Result & Winning Pitcher Summary Banner */}
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/60 rounded-2xl text-xs shrink-0">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span className="font-black text-slate-400 uppercase text-[10px] tracking-wider">Marcador Oficial:</span>
             <div className="flex items-center gap-2 font-black text-slate-900 dark:text-white">
               <span className="text-slate-700 dark:text-slate-300">{game.awayTeamName}</span>
@@ -1119,6 +1592,74 @@ export default function ScorebookModal({
               <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-black text-[10px] uppercase">
                 Finalizado
               </span>
+            )}
+            {isJefe ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isScoreLocked(game)) {
+                      setPendingScoreConfirm({
+                        mode: 'unlock',
+                        proposedAway: game.score?.away ?? 0,
+                        proposedHome: game.score?.home ?? 0,
+                        onConfirmed: async () => {
+                          await updateDoc(doc(db, 'games', game.id), { scoreLocked: false });
+                        },
+                      });
+                    } else {
+                      updateDoc(doc(db, 'games', game.id), {
+                        scoreLocked: true,
+                        scoreLockedAt: new Date().toISOString(),
+                        scoreLockedBy: userProfile?.displayName || userProfile?.email || 'Jefe de Categoría',
+                      });
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black uppercase border transition-all cursor-pointer ${
+                    isScoreLocked(game)
+                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30 hover:bg-amber-500/25'
+                      : 'bg-slate-200/70 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:bg-indigo-500/10 hover:text-indigo-600'
+                  }`}
+                  title={isScoreLocked(game) ? 'Score bloqueado contra cambios accidentales' : 'Bloquear score'}
+                >
+                  {isScoreLocked(game) ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                  <span>{isScoreLocked(game) ? 'Bloqueado' : 'Libre'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingScoreConfirm({
+                      mode: 'edit',
+                      proposedAway: game.score?.away ?? 0,
+                      proposedHome: game.score?.home ?? 0,
+                      reason: isScoreLocked(game)
+                        ? 'El marcador está bloqueado (Lock). Confirma el nuevo score si estás seguro de cambiarlo.'
+                        : 'Ajusta el marcador oficial y se bloqueará automáticamente al guardar.',
+                      onConfirmed: async (a, h) => {
+                        await updateDoc(doc(db, 'games', game.id), {
+                          score: { away: a, home: h },
+                          status: 'completed',
+                          scoreLocked: true,
+                          scoreLockedAt: new Date().toISOString(),
+                          scoreLockedBy: userProfile?.displayName || userProfile?.email || 'Jefe de Categoría',
+                        });
+                      },
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-bold bg-white dark:bg-slate-700 hover:bg-indigo-50 dark:hover:bg-slate-600 text-indigo-600 dark:text-indigo-300 border border-slate-200 dark:border-slate-600 transition-all cursor-pointer"
+                  title="Cambiar marcador oficial"
+                >
+                  <Edit3 className="w-3 h-3" />
+                  <span>Cambiar Score</span>
+                </button>
+              </>
+            ) : (
+              isScoreLocked(game) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                  <Lock className="w-3 h-3" />
+                  Bloqueado
+                </span>
+              )
             )}
           </div>
           <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -1148,18 +1689,22 @@ export default function ScorebookModal({
           <div className="flex flex-wrap items-center gap-1.5 p-2 bg-slate-100 dark:bg-slate-800/80 rounded-2xl shrink-0">
             <span className="text-[10px] font-black uppercase text-slate-400 px-2 tracking-wider">Hojas del Libro:</span>
             {[
-              { key: 'awayBatting', label: `⚾ 1. Bateo ${game.awayTeamName} (Visitante)`, exists: Boolean(game.scorebooks?.awayBatting), teamType: 'away' },
-              { key: 'homeBatting', label: `⚾ 2. Bateo ${game.homeTeamName} (Local)`, exists: Boolean(game.scorebooks?.homeBatting), teamType: 'home' },
-              { key: 'awayPitching', label: `3. Pitcheo ${game.awayTeamName}`, exists: Boolean(game.scorebooks?.awayPitching), teamType: 'away' },
-              { key: 'homePitching', label: `4. Pitcheo ${game.homeTeamName}`, exists: Boolean(game.scorebooks?.homePitching), teamType: 'home' },
+              { key: 'awayBatting' as SheetKeyType, label: `⚾ 1. Bateo ${game.awayTeamName} (Visitante)`, exists: isSheetUploaded(game, 'awayBatting'), teamType: 'away' },
+              { key: 'homeBatting' as SheetKeyType, label: `⚾ 2. Bateo ${game.homeTeamName} (Local)`, exists: isSheetUploaded(game, 'homeBatting'), teamType: 'home' },
+              { key: 'awayPitching' as SheetKeyType, label: `3. Pitcheo ${game.awayTeamName}`, exists: isSheetUploaded(game, 'awayPitching'), teamType: 'away' },
+              { key: 'homePitching' as SheetKeyType, label: `4. Pitcheo ${game.homeTeamName}`, exists: isSheetUploaded(game, 'homePitching'), teamType: 'home' },
             ].filter(sheet => sheet.exists || sheet.key === 'awayBatting' || sheet.key === 'homeBatting' || activeSheetKey === sheet.key).map(sheet => {
               const isSelected = activeSheetKey === sheet.key;
+              const sheetTeamType = sheet.teamType as 'away' | 'home';
+              const sheetCat = sheet.key.includes('Pitching') ? 'pitching' : 'batting';
+              const sheetLocked = isTeamBoxScoreLocked(game, sheetTeamType, sheetCat);
               return (
                 <button
                   key={sheet.key}
                   type="button"
                   onClick={() => {
                     setActiveSheetKey(sheet.key);
+                    setIsEditing(false);
                     if (editableBoxScore?.teams) {
                       const idx = editableBoxScore.teams.findIndex(t => t.teamType === sheet.teamType);
                       if (idx !== -1) setActiveTeamIdx(idx);
@@ -1172,6 +1717,9 @@ export default function ScorebookModal({
                   }`}
                 >
                   <span>{sheet.label}</span>
+                  {sheetLocked && (
+                    <Lock className={`w-3 h-3 ${isSelected ? 'text-amber-300' : 'text-amber-500'}`} />
+                  )}
                   {sheet.exists ? (
                     <span className="flex items-center gap-1 px-1.5 py-0.5 text-[9px] rounded-md bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 font-black">
                       <CheckCircle2 className="w-3 h-3 text-emerald-500" />
@@ -1205,14 +1753,45 @@ export default function ScorebookModal({
             </div>
           ) : (
             /* Document / Photo View */
-            <div className="flex-1 overflow-auto rounded-2xl bg-slate-950/5 dark:bg-slate-950/50 p-3 flex items-center justify-center min-h-[350px]">
+            <div
+              onDragEnter={(e) => {
+                if (!isJefe || !onUploadBook) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+                modalDragCounterRef.current += 1;
+                setDragActiveModal(true);
+              }}
+              onDragOver={(e) => {
+                if (!isJefe || !onUploadBook) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+                if (!dragActiveModal) setDragActiveModal(true);
+              }}
+              onDragLeave={(e) => {
+                if (!isJefe || !onUploadBook) return;
+                e.preventDefault();
+                e.stopPropagation();
+                modalDragCounterRef.current = Math.max(0, modalDragCounterRef.current - 1);
+                if (modalDragCounterRef.current === 0) setDragActiveModal(false);
+              }}
+              onDrop={handleModalDrop}
+              className={`flex-1 overflow-auto rounded-2xl p-3 flex items-center justify-center min-h-[350px] transition-all border-2 ${
+                dragActiveModal
+                  ? 'border-dashed border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30'
+                  : 'border-transparent bg-slate-950/5 dark:bg-slate-950/50'
+              }`}
+            >
               {activeDocumentUrl || loadingFile ? (
                 renderDocumentViewer(activeDocumentUrl, "max-h-[70vh]")
               ) : (
                 <div className="text-center space-y-3 p-8">
-                  <ImageIcon className="w-12 h-12 text-slate-400 mx-auto" />
-                  <p className="text-sm font-bold text-slate-500 uppercase tracking-wider">
-                    No hay imagen o documento cargado para este partido
+                  <ImageIcon className="w-12 h-12 text-slate-400 mx-auto pointer-events-none" />
+                  <p className="text-sm font-bold text-slate-500 uppercase tracking-wider pointer-events-none">
+                    {dragActiveModal
+                      ? 'Suelta la imagen o archivo del libro aquí'
+                      : 'No hay imagen o documento cargado para este partido'}
                   </p>
                   {isJefe && (
                     <button
@@ -1299,6 +1878,51 @@ export default function ScorebookModal({
               </div>
             </motion.div>
           </div>
+        )}
+      </AnimatePresence>
+
+      {/* Score Lock Confirmation Modal */}
+      <AnimatePresence>
+        {pendingScoreConfirm && (
+          <ScoreChangeConfirmModal
+            isOpen={true}
+            mode={pendingScoreConfirm.mode}
+            awayTeamName={game.awayTeamName}
+            homeTeamName={game.homeTeamName}
+            currentAwayScore={game.score?.away ?? 0}
+            currentHomeScore={game.score?.home ?? 0}
+            proposedAwayScore={pendingScoreConfirm.proposedAway}
+            proposedHomeScore={pendingScoreConfirm.proposedHome}
+            reason={pendingScoreConfirm.reason}
+            onConfirm={async (finalAway, finalHome) => {
+              const fn = pendingScoreConfirm.onConfirmed;
+              setPendingScoreConfirm(null);
+              if (fn) await fn(finalAway, finalHome);
+            }}
+            onCancel={() => setPendingScoreConfirm(null)}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Per-Team Box Score Lock Confirmation Modal */}
+      <AnimatePresence>
+        {pendingBoxScoreLockConfirm && (
+          <BoxScoreLockConfirmModal
+            isOpen={true}
+            mode={pendingBoxScoreLockConfirm.mode}
+            teamName={pendingBoxScoreLockConfirm.teamName}
+            teamSideLabel={pendingBoxScoreLockConfirm.teamType === 'home' ? 'Local' : 'Visitante'}
+            categoryLabel="Box Score Bateo"
+            lockedBy={pendingBoxScoreLockConfirm.lockedBy}
+            reason={pendingBoxScoreLockConfirm.reason}
+            isSubmitting={savingBoxScoreLock}
+            onConfirm={async () => {
+              const fn = pendingBoxScoreLockConfirm.onConfirmed;
+              setPendingBoxScoreLockConfirm(null);
+              if (fn) await fn();
+            }}
+            onCancel={() => setPendingBoxScoreLockConfirm(null)}
+          />
         )}
       </AnimatePresence>
 
@@ -1791,7 +2415,7 @@ export default function ScorebookModal({
               </div>
 
               {/* Action Buttons */}
-              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
                   disabled={savingAdjust}
@@ -1803,8 +2427,8 @@ export default function ScorebookModal({
                 <button
                   type="button"
                   disabled={savingAdjust}
-                  onClick={handleSaveBatterAdjustment}
-                  className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-lg shadow-indigo-600/20 active:scale-95 cursor-pointer disabled:opacity-50"
+                  onClick={() => handleSaveBatterAdjustment(false)}
+                  className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-indigo-600/20 active:scale-95 cursor-pointer disabled:opacity-50"
                 >
                   {savingAdjust ? (
                     <>
@@ -1817,6 +2441,16 @@ export default function ScorebookModal({
                       <span>Guardar Ajustes</span>
                     </>
                   )}
+                </button>
+                <button
+                  type="button"
+                  disabled={savingAdjust}
+                  onClick={() => handleSaveBatterAdjustment(true)}
+                  className="flex items-center gap-2 px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-lg shadow-amber-600/20 active:scale-95 cursor-pointer disabled:opacity-50"
+                  title="Guardar este ajuste y cerrar el candado de este Box Score para que nadie lo modifique"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Guardar y Bloquear 🔒</span>
                 </button>
               </div>
             </motion.div>
@@ -1873,80 +2507,139 @@ export default function ScorebookModal({
       );
     }
 
+    const currentTeamLocked = getTeamLockState(currentTeam);
+
     return (
       <div className="space-y-4">
         {/* Team Tabs Selector (if multiple teams detected, e.g. Away and Home) */}
         <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-2xl border border-slate-100 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-2">
-            {editableBoxScore.teams.map((team, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => {
-                  setActiveTeamIdx(idx);
-                  const targetSheet = team.teamType === 'away' ? 'awayBatting' : 'homeBatting';
-                  if (game.scorebooks && game.scorebooks[targetSheet]) {
-                    setActiveSheetKey(targetSheet);
-                  }
-                }}
-                className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  activeTeamIdx === idx
-                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/20'
-                    : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-600'
-                }`}
-              >
-                <span>{team.teamName || `Equipo ${idx + 1}`}</span>
-                {team.totals?.avg && (
-                  <span className={`px-1.5 py-0.5 rounded text-[10px] ${
-                    activeTeamIdx === idx ? 'bg-indigo-700 text-white' : 'bg-slate-100 dark:bg-slate-600 text-slate-600 dark:text-slate-300'
-                  }`}>
-                    AVG {team.totals.avg}
-                  </span>
-                )}
-              </button>
-            ))}
+            {editableBoxScore.teams.map((team, idx) => {
+              const teamLocked = getTeamLockState(team);
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => {
+                    setActiveTeamIdx(idx);
+                    setIsEditing(false);
+                    const targetSheet: SheetKeyType = team.teamType === 'away' ? 'awayBatting' : 'homeBatting';
+                    if (isSheetUploaded(game, targetSheet)) {
+                      setActiveSheetKey(targetSheet);
+                    }
+                  }}
+                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    activeTeamIdx === idx
+                      ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/20'
+                      : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-600'
+                  }`}
+                >
+                  {teamLocked ? (
+                    <Lock className={`w-3.5 h-3.5 shrink-0 ${activeTeamIdx === idx ? 'text-amber-300' : 'text-amber-500'}`} />
+                  ) : (
+                    <Unlock className={`w-3 h-3 shrink-0 opacity-60 ${activeTeamIdx === idx ? 'text-indigo-200' : 'text-slate-400'}`} />
+                  )}
+                  <span>{team.teamName || `Equipo ${idx + 1}`}</span>
+                  {team.totals?.avg && (
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] ${
+                      activeTeamIdx === idx ? 'bg-indigo-700 text-white' : 'bg-slate-100 dark:bg-slate-600 text-slate-600 dark:text-slate-300'
+                    }`}>
+                      AVG {team.totals.avg}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
-          {/* Edit / Save controls for Jefe */}
-          {isJefe && (
-            <div className="flex items-center gap-2">
-              {isEditing ? (
+          {/* Per-Box-Score Lock & Edit Controls */}
+          <div className="flex flex-wrap items-center gap-2">
+            {currentTeamLocked ? (
+              <>
+                <span
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-xs font-black uppercase tracking-wider"
+                  title={currentTeam?.lockedBy ? `Bloqueado por ${currentTeam.lockedBy}` : 'Box Score protegido contra cambios'}
+                >
+                  <Lock className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Box Score Bloqueado</span>
+                </span>
+                {isJefe && (
+                  <button
+                    type="button"
+                    disabled={savingBoxScoreLock}
+                    onClick={() => handleRequestUnlockTeam(activeTeamIdx)}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-white dark:bg-slate-700 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-700 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer shadow-sm"
+                    title="Abrir candado para editar este Box Score"
+                  >
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>Abrir Candado</span>
+                  </button>
+                )}
+              </>
+            ) : isJefe ? (
+              isEditing ? (
                 <>
                   <button
                     type="button"
                     onClick={() => handleAddBatter(activeTeamIdx)}
-                    className="flex items-center gap-1 px-3 py-1.5 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 rounded-xl text-xs font-bold transition-all"
+                    className="flex items-center gap-1 px-3 py-1.5 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 rounded-xl text-xs font-bold transition-all cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Agregar Bateador</span>
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setIsEditing(false);
+                      if (game.boxScore) setEditableBoxScore(game.boxScore);
+                    }}
+                    className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
                     disabled={savingBoxScore}
                     onClick={handleSaveBoxScore}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-emerald-600/20"
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-emerald-600/20 cursor-pointer"
                   >
                     {savingBoxScore ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
-                      <Save className="w-3.5 h-3.5" />
+                      <Lock className="w-3.5 h-3.5" />
                     )}
-                    <span>Guardar Cambios</span>
+                    <span>Guardar y Bloquear</span>
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => setIsEditing(true)}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-all"
-                  title="Editar nombres o corregir estadísticas"
-                >
-                  <Edit3 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                  <span>Editar Box Score</span>
-                </button>
-              )}
-            </div>
-          )}
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setIsEditing(true)}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                    title="Editar nombres o corregir estadísticas"
+                  >
+                    <Edit3 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <span>Editar Box Score</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingBoxScoreLock}
+                    onClick={() => applyTeamBoxScoreLock(activeTeamIdx, true)}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-amber-500/20 cursor-pointer"
+                    title="Cerrar el candado de este Box Score para protegerlo contra cualquier modificación o sobrescritura"
+                  >
+                    {savingBoxScoreLock ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Lock className="w-3.5 h-3.5" />
+                    )}
+                    <span>Terminar y Bloquear</span>
+                  </button>
+                </>
+              )
+            ) : null}
+          </div>
         </div>
 
         {/* Cédula status badge */}
@@ -2301,30 +2994,44 @@ export default function ScorebookModal({
                             <span className="text-slate-500 dark:text-slate-400 text-[11px] font-medium">
                               {batter.extraNotes || '-'}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => handleStartAdjusting(activeTeamIdx, bIdx, batter)}
-                              className="opacity-0 group-hover/note:opacity-100 p-1 text-indigo-500 hover:text-indigo-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded transition-all cursor-pointer"
-                              title="Ajustar notas de este bateador"
-                            >
-                              <Edit3 className="w-3 h-3" />
-                            </button>
+                            {!currentTeamLocked && (
+                              <button
+                                type="button"
+                                onClick={() => handleStartAdjusting(activeTeamIdx, bIdx, batter)}
+                                className="opacity-0 group-hover/note:opacity-100 p-1 text-indigo-500 hover:text-indigo-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded transition-all cursor-pointer"
+                                title="Ajustar notas de este bateador"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                              </button>
+                            )}
                           </div>
                         )}
                       </td>
 
-                      {/* Icono de Editar a la derecha de Notas Extrabase */}
+                      {/* Icono de Editar / Candado a la derecha de Notas Extrabase */}
                       <td className="py-2 px-2 text-center whitespace-nowrap">
                         {isJefe ? (
-                          <button
-                            type="button"
-                            onClick={() => handleStartAdjusting(activeTeamIdx, bIdx, batter)}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/80 text-indigo-600 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/80 rounded-xl text-xs font-bold transition-all shadow-sm hover:scale-105 active:scale-95 cursor-pointer group"
-                            title="Editar turnos al bat y asignar jugador del roster oficial"
-                          >
-                            <Edit3 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 group-hover:rotate-12 transition-transform" />
-                            <span className="text-[10px] font-black uppercase tracking-wider">Editar</span>
-                          </button>
+                          currentTeamLocked ? (
+                            <button
+                              type="button"
+                              onClick={() => handleStartAdjusting(activeTeamIdx, bIdx, batter)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/80 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                              title="Box Score bloqueado (haz clic para abrir candado si deseas editar)"
+                            >
+                              <Lock className="w-3 h-3 text-amber-500" />
+                              <span className="text-[10px] font-black uppercase tracking-wider">Bloqueado</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleStartAdjusting(activeTeamIdx, bIdx, batter)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/80 text-indigo-600 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/80 rounded-xl text-xs font-bold transition-all shadow-sm hover:scale-105 active:scale-95 cursor-pointer group"
+                              title="Editar turnos al bat y asignar jugador del roster oficial"
+                            >
+                              <Edit3 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 group-hover:rotate-12 transition-transform" />
+                              <span className="text-[10px] font-black uppercase tracking-wider">Editar</span>
+                            </button>
+                          )
                         ) : (
                           <span className="text-slate-300 dark:text-slate-700 text-xs">-</span>
                         )}

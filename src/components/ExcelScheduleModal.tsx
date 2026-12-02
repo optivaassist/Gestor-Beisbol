@@ -307,7 +307,7 @@ export default function ExcelScheduleModal({
     );
   };
 
-  // Automatic parser tailored for 17 Jornadas with 9 games each across grid blocks and tables
+  // Automatic parser tailored for multi-Jornada grids and tables (supports 9, 10+ games per jornada)
   const runAutoParser = (sheets: RawSheetInfo[]): ParsedRolGame[] => {
     const parsed: ParsedRolGame[] = [];
 
@@ -418,7 +418,7 @@ export default function ExcelScheduleModal({
               vs?: number;
             } | null = null;
 
-            for (let r = rowStart; r <= rowEnd && gamesForThisJornada < 9; r++) {
+            for (let r = rowStart; r <= rowEnd; r++) {
               const row = rows[r];
               if (!row || row.length === 0) continue;
 
@@ -727,10 +727,6 @@ export default function ExcelScheduleModal({
               else if (valNorm.includes('fecha') || valNorm.includes('date') || valNorm.includes('dia') || valNorm === 'f') colMap!.fecha = idx;
               else if (valNorm.includes('partido') || valNorm.includes('juego') || valNorm.includes('enfrentamiento') || valNorm.includes('match') || valNorm.includes('duelo')) colMap!.matchup = idx;
             });
-            continue;
-          }
-
-          if (gamesForCurrentJornada >= 9) {
             continue;
           }
 
@@ -1600,7 +1596,7 @@ export default function ExcelScheduleModal({
                           type="button"
                           onClick={handleReScan}
                           className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 border border-slate-200 dark:border-slate-700 px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
-                          title="Volver a analizar las hojas del Excel buscando las 17 jornadas (9 juegos c/u)"
+                          title="Volver a analizar las hojas del Excel buscando todas las jornadas y juegos"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
                           <span>Volver a correr</span>
@@ -1666,7 +1662,7 @@ export default function ExcelScheduleModal({
                           <span>Borrar rol anterior al importar (Sobrescribir completamente la base de datos con este archivo)</span>
                         </label>
                         <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-bold uppercase tracking-wider bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 rounded-full">
-                          {uniqueJornadas.length} Jornadas detectadas (9 juegos c/u)
+                          {uniqueJornadas.length} Jornadas detectadas
                         </span>
                       </div>
 

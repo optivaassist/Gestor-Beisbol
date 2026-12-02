@@ -68,9 +68,12 @@ export default function ScheduleExportModal({
   // Active Season
   const activeSeason = seasons.find(s => s.active);
 
-  // Matching games count and preview
+  // Matching games count and preview (exclude games marked as "Queda Pendiente")
   const matchingGames = useMemo(() => {
     return games.filter(g => {
+      // Exclude games marked as "Queda Pendiente"
+      if (g.isPending) return false;
+
       const homeTeam = teams.find(t => t.id === g.homeTeamId);
       const awayTeam = teams.find(t => t.id === g.awayTeamId);
       const gameCat = g.category || homeTeam?.category || awayTeam?.category;
@@ -327,6 +330,12 @@ export default function ScheduleExportModal({
               <p className="text-xs text-rose-500 italic">
                 No hay partidos que coincidan con esta categoría y jornada.
               </p>
+            )}
+
+            {games.some(g => g.isPending) && (
+              <div className="pt-1 border-t border-slate-200/60 dark:border-slate-800/60 flex items-center gap-1.5 text-[10px] text-amber-600 dark:text-amber-400 font-bold">
+                <span>ℹ️ Los juegos marcados como "Queda Pendiente" están automáticamente excluidos del archivo PDF.</span>
+              </div>
             )}
           </div>
         </div>

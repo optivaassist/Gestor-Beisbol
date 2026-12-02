@@ -3,7 +3,7 @@ import { db, auth, handleFirestoreError, OperationType } from '../firebase';
 import { collection, onSnapshot, query, addDoc, writeBatch, doc, getDocs, where, orderBy, updateDoc, deleteDoc } from 'firebase/firestore';
 import { Team, Game, CATEGORIES, Category, CATEGORY_FIELDS, Season, GAME_SLOTS, GameSlot, UserProfile, TournamentType, TOURNAMENTS, DayOfWeek, GameTime, formatFieldName, formatTeamName } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
-import { Calendar, Plus, Play, Trash2, CheckCircle2, AlertCircle, MapPin, Settings2, User, Cpu, Lock, Trophy, GripVertical, Clock, Check, Edit3, X, Sparkles, Search, Filter, FileSpreadsheet, Loader2, ArrowRight, FileDown, Scale, CalendarClock, CloudRain } from 'lucide-react';
+import { Calendar, Plus, Play, Trash2, CheckCircle2, AlertCircle, MapPin, Settings2, User, Cpu, Lock, Trophy, GripVertical, Clock, Check, Edit3, X, Sparkles, Search, Filter, FileSpreadsheet, Loader2, ArrowRight, FileDown, Scale, CalendarClock, CloudRain, PauseCircle } from 'lucide-react';
 import ExcelScheduleModal from './ExcelScheduleModal';
 import ScheduleExportModal from './ScheduleExportModal';
 import ColtEquityModal from './ColtEquityModal';
@@ -43,7 +43,7 @@ export default function ScheduleManager({
   const [recentlyUpdatedGameId, setRecentlyUpdatedGameId] = useState<string | null>(null);
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [editingGame, setEditingGame] = useState<Game | null>(null);
-  const [editFormData, setEditFormData] = useState<{ awayTeamId: string; homeTeamId: string; date: string; time: string; field: string; jornada?: number }>({ awayTeamId: '', homeTeamId: '', date: '', time: '08:00', field: '' });
+  const [editFormData, setEditFormData] = useState<{ awayTeamId: string; homeTeamId: string; date: string; time: string; field: string; jornada?: number; isPending?: boolean }>({ awayTeamId: '', homeTeamId: '', date: '', time: '08:00', field: '', isPending: false });
   const [confirmDeleteSingleGame, setConfirmDeleteSingleGame] = useState<Game | null>(null);
   const [isDeletingGame, setIsDeletingGame] = useState(false);
   const [seasonToDelete, setSeasonToDelete] = useState<Season | null>(null);
@@ -57,6 +57,33 @@ export default function ScheduleManager({
   const [showAutoGenerateModal, setShowAutoGenerateModal] = useState(false);
   const [isCustomEditField, setIsCustomEditField] = useState(false);
   const [isCustomEditTime, setIsCustomEditTime] = useState(false);
+
+  // Additional Game Modal State
+  const [showAddAdditionalGame, setShowAddAdditionalGame] = useState(false);
+  const [isSavingAdditionalGame, setIsSavingAdditionalGame] = useState(false);
+  const [isCustomAddField, setIsCustomAddField] = useState(false);
+  const [isCustomAddTime, setIsCustomAddTime] = useState(false);
+  const [selectedPendingGameId, setSelectedPendingGameId] = useState<string>('');
+  const [pendingActionMode, setPendingActionMode] = useState<'create_new' | 'move_pending'>('create_new');
+  const [addFormData, setAddFormData] = useState<{
+    category: Category;
+    tournament: TournamentType;
+    jornada: number;
+    awayTeamId: string;
+    homeTeamId: string;
+    date: string;
+    time: string;
+    field: string;
+  }>({
+    category: 'Colt',
+    tournament: 'Regular',
+    jornada: 10,
+    awayTeamId: '',
+    homeTeamId: '',
+    date: '2026-10-10',
+    time: '15:00',
+    field: 'Zorros',
+  });
 
   const canEdit = (_category?: Category) => true;
 
@@ -428,6 +455,224 @@ export default function ScheduleManager({
     { value: '15:00', label: '15:00 hrs (3:00 PM Tarde)' },
   ], []);
 
+  const pendingGamesAvailable = useMemo(() => {
+    return games.filter(g => g.isPending || !g.field || g.field.toLowerCase().includes('por definir'));
+  }, [games]);
+
+  const addCategoryFields = useMemo(() => {
+    const cat = addFormData.category || 'Colt';
+    const fields = CATEGORY_FIELDS[cat] ? [...CATEGORY_FIELDS[cat]] : ['Zorros', 'Cliserio Sanchez'];
+    if (cat === 'Colt') {
+      if (!fields.includes('Zorros')) fields.unshift('Zorros');
+      if (!fields.includes('Cliserio Sanchez')) fields.push('Cliserio Sanchez');
+    }
+    return fields.map(f => formatFieldName(f));
+  }, [addFormData.category]);
+
+  const addCategoryTeams = useMemo(() => {
+    const list = teams.filter(t => t.category === addFormData.category);
+    return list.length > 0 ? list : teams;
+  }, [teams, addFormData.category]);
+
+  const gamesCountInTargetJornada = useMemo(() => {
+    return games.filter(g => {
+      const cat = g.category || teams.find(t => t.id === g.homeTeamId)?.category;
+      return Number(g.jornada) === Number(addFormData.jornada) && (!cat || cat === addFormData.category);
+    }).length;
+  }, [games, teams, addFormData.jornada, addFormData.category]);
+
+  const teamsPlayingInTargetJornada = useMemo(() => {
+    const ids = new Set<string>();
+    games.forEach(g => {
+      if (Number(g.jornada) === Number(addFormData.jornada)) {
+        if (g.homeTeamId) ids.add(g.homeTeamId);
+        if (g.awayTeamId) ids.add(g.awayTeamId);
+      }
+    });
+    return ids;
+  }, [games, addFormData.jornada]);
+
+  const handleOpenAddAdditionalGame = (targetJornada?: number) => {
+    const resolvedJornada =
+      typeof targetJornada === 'number' && !isNaN(targetJornada)
+        ? targetJornada
+        : viewJornada !== 'All'
+          ? Number(viewJornada)
+          : 10;
+    const resolvedCategory: Category = viewCategory !== 'All' ? viewCategory : 'Colt';
+    const resolvedTournament: TournamentType = viewTournament !== 'All' ? viewTournament : 'Regular';
+
+    // Determine date from existing games in that jornada if available
+    const jGames = games.filter(
+      g => Number(g.jornada) === resolvedJornada && g.date
+    );
+    let defaultDateStr = selectedWeekendBase || new Date().toISOString().split('T')[0];
+    if (jGames.length > 0) {
+      const validDates = jGames
+        .map(g => new Date(g.date))
+        .filter(d => !isNaN(d.getTime()))
+        .sort((a, b) => a.getTime() - b.getTime());
+      if (validDates.length > 0) {
+        const refD = validDates[0];
+        const yyyy = refD.getFullYear();
+        const mm = String(refD.getMonth() + 1).padStart(2, '0');
+        const dd = String(refD.getDate()).padStart(2, '0');
+        defaultDateStr = `${yyyy}-${mm}-${dd}`;
+      }
+    }
+
+    const catFields = CATEGORY_FIELDS[resolvedCategory];
+    const defaultField = formatFieldName(catFields && catFields.length > 0 ? catFields[0] : 'Zorros');
+    const catTeams = teams.filter(t => t.category === resolvedCategory);
+
+    setSelectedPendingGameId('');
+    setPendingActionMode('create_new');
+    setIsCustomAddField(false);
+    setIsCustomAddTime(false);
+    setAddFormData({
+      category: resolvedCategory,
+      tournament: resolvedTournament,
+      jornada: resolvedJornada,
+      awayTeamId: catTeams[0]?.id || '',
+      homeTeamId: catTeams[1]?.id || '',
+      date: defaultDateStr,
+      time: '15:00',
+      field: defaultField,
+    });
+    setShowAddAdditionalGame(true);
+  };
+
+  const handleSelectPendingGameForModal = (pendingId: string) => {
+    setSelectedPendingGameId(pendingId);
+    if (!pendingId) {
+      setPendingActionMode('create_new');
+      return;
+    }
+    const pg = games.find(g => g.id === pendingId);
+    if (!pg) return;
+
+    const matchedAway = teams.find(
+      t => t.id === pg.awayTeamId || t.name.trim().toLowerCase() === pg.awayTeamName?.trim().toLowerCase()
+    );
+    const matchedHome = teams.find(
+      t => t.id === pg.homeTeamId || t.name.trim().toLowerCase() === pg.homeTeamName?.trim().toLowerCase()
+    );
+    const resolvedCat = (pg.category || matchedHome?.category || matchedAway?.category || addFormData.category) as Category;
+
+    setAddFormData(prev => ({
+      ...prev,
+      category: resolvedCat,
+      tournament: pg.tournament || prev.tournament,
+      awayTeamId: matchedAway?.id || pg.awayTeamId || prev.awayTeamId,
+      homeTeamId: matchedHome?.id || pg.homeTeamId || prev.homeTeamId,
+    }));
+    setPendingActionMode('move_pending');
+  };
+
+  const handleSaveAdditionalGame = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!addFormData.awayTeamId || !addFormData.homeTeamId) {
+      setNotification({
+        type: 'error',
+        message: 'Selecciona tanto el equipo Visitante como el equipo Local.'
+      });
+      setTimeout(() => setNotification(null), 4000);
+      return;
+    }
+    if (addFormData.awayTeamId === addFormData.homeTeamId) {
+      setNotification({
+        type: 'error',
+        message: 'El equipo Visitante y el equipo Local no pueden ser el mismo.'
+      });
+      setTimeout(() => setNotification(null), 4000);
+      return;
+    }
+
+    setIsSavingAdditionalGame(true);
+    try {
+      const [hours, minutes] = addFormData.time.split(':');
+      const [y, m, d] = addFormData.date.split('-').map(Number);
+      const gameDate = new Date(y, m - 1, d, parseInt(hours || '15', 10), parseInt(minutes || '0', 10), 0, 0);
+
+      const awayTeam = teams.find(t => t.id === addFormData.awayTeamId);
+      const homeTeam = teams.find(t => t.id === addFormData.homeTeamId);
+      const pendingSource = selectedPendingGameId ? games.find(g => g.id === selectedPendingGameId) : undefined;
+
+      const awayTeamName = formatTeamName(awayTeam?.name || pendingSource?.awayTeamName || 'Visitante');
+      const homeTeamName = formatTeamName(homeTeam?.name || pendingSource?.homeTeamName || 'Local');
+      const resolvedField = formatFieldName(addFormData.field.trim()) || 'Zorros';
+      const resolvedJornada = Math.max(1, Number(addFormData.jornada) || 1);
+
+      if (pendingActionMode === 'move_pending' && selectedPendingGameId) {
+        const gameRef = doc(db, 'games', selectedPendingGameId);
+        await updateDoc(gameRef, {
+          awayTeamId: addFormData.awayTeamId,
+          awayTeamName,
+          homeTeamId: addFormData.homeTeamId,
+          homeTeamName,
+          category: addFormData.category,
+          tournament: addFormData.tournament,
+          jornada: resolvedJornada,
+          date: gameDate.toISOString(),
+          field: resolvedField,
+          isPending: false,
+        });
+        setRecentlyUpdatedGameId(selectedPendingGameId);
+        setTimeout(() => setRecentlyUpdatedGameId(null), 4000);
+        setShowAddAdditionalGame(false);
+        setNotification({
+          type: 'success',
+          message: `¡Juego pendiente reprogramado a la Jornada ${resolvedJornada}! (${awayTeamName} vs ${homeTeamName} • ${resolvedField})`
+        });
+      } else {
+        const createdRef = await addDoc(collection(db, 'games'), {
+          leagueId: 'default',
+          awayTeamId: addFormData.awayTeamId,
+          awayTeamName,
+          homeTeamId: addFormData.homeTeamId,
+          homeTeamName,
+          category: addFormData.category,
+          tournament: addFormData.tournament,
+          jornada: resolvedJornada,
+          date: gameDate.toISOString(),
+          field: resolvedField,
+          status: 'scheduled',
+          score: { home: 0, away: 0 },
+          inning: 1,
+          isTop: true,
+          outs: 0,
+          balls: 0,
+          strikes: 0,
+          runners: { first: null, second: null, third: null },
+          currentBatterIndex: { home: 0, away: 0 },
+          isPending: false,
+        });
+        setRecentlyUpdatedGameId(createdRef.id);
+        setTimeout(() => setRecentlyUpdatedGameId(null), 4000);
+        setShowAddAdditionalGame(false);
+        setNotification({
+          type: 'success',
+          message: `¡Juego adicional agregado a la Jornada ${resolvedJornada}! (${awayTeamName} vs ${homeTeamName} • ${resolvedField})`
+        });
+      }
+      setTimeout(() => setNotification(null), 5000);
+    } catch (error) {
+      console.error('Error saving additional game:', error);
+      handleFirestoreError(
+        error,
+        pendingActionMode === 'move_pending' && selectedPendingGameId ? OperationType.UPDATE : OperationType.CREATE,
+        'games'
+      );
+      setNotification({
+        type: 'error',
+        message: 'No se pudo guardar el juego adicional. Intenta de nuevo.'
+      });
+      setTimeout(() => setNotification(null), 4000);
+    } finally {
+      setIsSavingAdditionalGame(false);
+    }
+  };
+
   // Manual Edit Game handlers
   const handleOpenEditGame = (game: Game) => {
     setEditingGame(game);
@@ -450,7 +695,8 @@ export default function ScheduleManager({
       date: `${yyyy}-${mm}-${dd}`,
       time: `${hours}:${mins}`,
       field: game.field || '',
-      jornada: game.jornada
+      jornada: game.jornada,
+      isPending: Boolean(game.isPending)
     });
   };
 
@@ -477,14 +723,17 @@ export default function ScheduleManager({
         ...(resolvedCat ? { category: resolvedCat } : {}),
         date: newDate.toISOString(),
         field: editFormData.field.trim() || 'Campo Principal',
-        ...(editFormData.jornada !== undefined ? { jornada: Number(editFormData.jornada) } : {})
+        ...(editFormData.jornada !== undefined ? { jornada: Number(editFormData.jornada) } : {}),
+        isPending: Boolean(editFormData.isPending)
       });
       setRecentlyUpdatedGameId(editingGame.id);
       setTimeout(() => setRecentlyUpdatedGameId(null), 3500);
       setEditingGame(null);
       setNotification({
         type: 'success',
-        message: `Partido actualizado correctamente (${awayTeamName} vs ${homeTeamName}).`
+        message: editFormData.isPending
+          ? `Partido marcado como "Queda Pendiente" (${awayTeamName} vs ${homeTeamName}). No se incluirá al exportar el rol a PDF.`
+          : `Partido actualizado correctamente (${awayTeamName} vs ${homeTeamName}).`
       });
       setTimeout(() => setNotification(null), 4000);
     } catch (error) {
@@ -641,6 +890,17 @@ export default function ScheduleManager({
         </div>
         
         <div className="flex flex-wrap items-center gap-3">
+          {/* Botón: Agregar Juego Adicional */}
+          <button
+            type="button"
+            onClick={() => handleOpenAddAdditionalGame()}
+            className="flex items-center gap-2 bg-teal-600 hover:bg-teal-700 text-white font-black px-5 py-3 rounded-2xl transition-all shadow-lg shadow-teal-600/25 active:scale-95 cursor-pointer"
+            title="Agregar un juego adicional o pendiente a cualquier jornada (permite 10 o más juegos)"
+          >
+            <Plus className="w-5 h-5" />
+            <span>Agregar Juego Adicional</span>
+          </button>
+
           {/* Botón: Generar Rol Automático */}
           {(userProfile?.role === 'admin' || isJefe) && (
             <button
@@ -808,6 +1068,15 @@ export default function ScheduleManager({
                 </select>
                 <button
                   type="button"
+                  onClick={() => handleOpenAddAdditionalGame()}
+                  className="flex items-center gap-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest transition-all shadow-sm cursor-pointer active:scale-95"
+                  title="Agregar un juego adicional o pendiente a una jornada (ej. juego 10 en Jornada 10)"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Juego Adicional</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowRecorrerModal(true)}
                   className="flex items-center gap-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 rounded-lg px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-widest transition-all cursor-pointer active:scale-95"
                   title="Recorrer fechas por retraso de clima (+1 semana)"
@@ -920,6 +1189,15 @@ export default function ScheduleManager({
                         <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 rounded-full border border-slate-200 dark:border-slate-700">
                           {group.games.length} partidos
                         </span>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenAddAdditionalGame(group.jornada)}
+                          className="flex items-center gap-1 text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full bg-teal-500/10 hover:bg-teal-500/20 text-teal-600 dark:text-teal-400 border border-teal-500/30 transition-all cursor-pointer active:scale-95"
+                          title={`Agregar un juego adicional a la Jornada ${group.jornada}`}
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Agregar Juego</span>
+                        </button>
                       </div>
                     </div>
 
@@ -993,6 +1271,11 @@ export default function ScheduleManager({
                                   {game.jornada && (
                                     <span className="text-[10px] font-bold text-amber-600 dark:text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-md uppercase">
                                       Jornada {game.jornada}
+                                    </span>
+                                  )}
+                                  {game.isPending && (
+                                    <span className="text-[10px] font-black text-amber-600 dark:text-amber-400 bg-amber-500/15 border border-amber-500/30 px-2.5 py-0.5 rounded-md flex items-center gap-1 uppercase tracking-wider">
+                                      <PauseCircle className="w-3 h-3" /> Queda Pendiente
                                     </span>
                                   )}
                                   {isJustUpdated && (
@@ -1333,6 +1616,25 @@ export default function ScheduleManager({
                     </button>
                   </div>
 
+                  {/* Botón Queda Pendiente */}
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setEditFormData(prev => ({ ...prev, isPending: !prev.isPending }))}
+                      className={`w-full py-3 px-4 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2.5 transition-all cursor-pointer border ${
+                        editFormData.isPending
+                          ? 'bg-amber-500 text-white border-amber-600 shadow-lg shadow-amber-500/25 ring-2 ring-amber-400/50'
+                          : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-400 border-amber-500/30'
+                      }`}
+                    >
+                      <PauseCircle className="w-4 h-4 shrink-0" />
+                      <span>{editFormData.isPending ? '✓ Marcado: Queda Pendiente (No se exportará)' : 'Marcar como: Queda Pendiente'}</span>
+                    </button>
+                    <p className="text-[10px] text-slate-400 text-center mt-1">
+                      Los juegos marcados como <strong className="text-amber-600 dark:text-amber-400">"Queda Pendiente"</strong> se omiten automáticamente al exportar el rol en PDF.
+                    </p>
+                  </div>
+
                   {/* Borrar Juego Option */}
                   <button
                     type="button"
@@ -1341,6 +1643,369 @@ export default function ScheduleManager({
                   >
                     <Trash2 className="w-4 h-4" />
                     <span>Borrar este partido permanentemente</span>
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Modal: Agregar Juego Adicional */}
+      <AnimatePresence>
+        {showAddAdditionalGame && (
+          <div className="fixed inset-0 bg-black/65 backdrop-blur-sm z-[75] flex items-center justify-center p-4 overflow-y-auto">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 10 }}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 max-w-lg w-full space-y-5 shadow-2xl my-auto text-slate-900 dark:text-white"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-teal-600/15 text-teal-600 dark:text-teal-400 flex items-center justify-center shrink-0">
+                    <Plus className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-black uppercase tracking-tight">
+                      Agregar Juego Adicional
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Programa partidos extras o pendientes sin límite de 9 juegos por jornada.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAddAdditionalGame(false)}
+                  className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-white rounded-xl transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Helper banner: Pending games selector */}
+              {pendingGamesAvailable.length > 0 && (
+                <div className="p-3.5 bg-amber-500/10 border border-amber-500/25 rounded-2xl space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-black uppercase tracking-wider text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                      <PauseCircle className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span>Juegos Pendientes Detectados ({pendingGamesAvailable.length})</span>
+                    </span>
+                  </div>
+                  <select
+                    value={selectedPendingGameId}
+                    onChange={(e) => handleSelectPendingGameForModal(e.target.value)}
+                    className="w-full bg-white dark:bg-slate-950 border border-amber-500/30 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
+                  >
+                    <option value="">-- Opcional: Cargar desde un juego pendiente --</option>
+                    {pendingGamesAvailable.map(pg => (
+                      <option key={pg.id} value={pg.id}>
+                        J{pg.jornada || '?'} • {formatTeamName(pg.awayTeamName)} vs {formatTeamName(pg.homeTeamName)} ({pg.category || 'General'})
+                      </option>
+                    ))}
+                  </select>
+
+                  {selectedPendingGameId && (
+                    <div className="grid grid-cols-2 gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setPendingActionMode('move_pending')}
+                        className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                          pendingActionMode === 'move_pending'
+                            ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
+                            : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        Reprogramar aquí (Quitar Pendiente)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingActionMode('create_new')}
+                        className={`py-2 px-2.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                          pendingActionMode === 'create_new'
+                            ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
+                            : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        Crear como partido nuevo
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <form onSubmit={handleSaveAdditionalGame} className="space-y-4">
+                {/* Category, Tournament & Jornada */}
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider">Categoría</label>
+                    <select
+                      value={addFormData.category}
+                      onChange={(e) => {
+                        const nextCat = e.target.value as Category;
+                        const nextFields = CATEGORY_FIELDS[nextCat];
+                        const nextCatTeams = teams.filter(t => t.category === nextCat);
+                        setAddFormData(prev => ({
+                          ...prev,
+                          category: nextCat,
+                          field: formatFieldName(nextFields?.[0] || prev.field),
+                          awayTeamId: nextCatTeams.some(t => t.id === prev.awayTeamId)
+                            ? prev.awayTeamId
+                            : (nextCatTeams[0]?.id || prev.awayTeamId),
+                          homeTeamId: nextCatTeams.some(t => t.id === prev.homeTeamId)
+                            ? prev.homeTeamId
+                            : (nextCatTeams[1]?.id || nextCatTeams[0]?.id || prev.homeTeamId),
+                        }));
+                      }}
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-2.5 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500 cursor-pointer"
+                    >
+                      {CATEGORIES.map(cat => (
+                        <option key={cat} value={cat}>{cat}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider">Torneo</label>
+                    <select
+                      value={addFormData.tournament}
+                      onChange={(e) => setAddFormData({ ...addFormData, tournament: e.target.value as TournamentType })}
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-2.5 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500 cursor-pointer"
+                    >
+                      {TOURNAMENTS.map(t => (
+                        <option key={t} value={t}>{t}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider">Jornada</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      required
+                      value={addFormData.jornada}
+                      onChange={(e) => setAddFormData({ ...addFormData, jornada: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-2.5 py-2 text-xs font-black text-center text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    />
+                  </div>
+                </div>
+
+                {/* Jornada game count info */}
+                <div className="px-3 py-2 rounded-xl bg-teal-500/10 border border-teal-500/20 text-[11px] font-bold text-teal-700 dark:text-teal-300 flex items-center justify-between">
+                  <span>Jornada {addFormData.jornada} ({addFormData.category}) tiene actualmente {gamesCountInTargetJornada} juego(s)</span>
+                  <span className="font-black">→ Será #{gamesCountInTargetJornada + 1}</span>
+                </div>
+
+                {/* Equipos Contendientes */}
+                <div className="p-3.5 bg-slate-50 dark:bg-slate-950/60 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-slate-400 flex items-center justify-between">
+                    <span>Equipos ({addFormData.category})</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAddFormData(prev => ({
+                          ...prev,
+                          awayTeamId: prev.homeTeamId,
+                          homeTeamId: prev.awayTeamId,
+                        }))
+                      }
+                      className="text-teal-600 dark:text-teal-400 font-bold hover:underline cursor-pointer"
+                    >
+                      ⇄ Intercambiar
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                        <TeamLogo teamId={addFormData.awayTeamId} size="xs" />
+                        <span>Visitante (1)</span>
+                      </label>
+                      <select
+                        required
+                        value={addFormData.awayTeamId}
+                        onChange={(e) => setAddFormData({ ...addFormData, awayTeamId: e.target.value })}
+                        className="w-full bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500 cursor-pointer"
+                      >
+                        <option value="">Seleccionar Equipo</option>
+                        <optgroup label={`Equipos ${addFormData.category}`}>
+                          {addCategoryTeams.map(t => (
+                            <option key={t.id} value={t.id}>
+                              {formatTeamName(t.name)}{teamsPlayingInTargetJornada.has(t.id) ? ` (Ya juega J${addFormData.jornada})` : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                        {teams.filter(t => t.category !== addFormData.category).length > 0 && (
+                          <optgroup label="Otras Categorías">
+                            {teams.filter(t => t.category !== addFormData.category).map(t => (
+                              <option key={t.id} value={t.id}>
+                                {formatTeamName(t.name)} ({t.category})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                        <TeamLogo teamId={addFormData.homeTeamId} size="xs" />
+                        <span>Local (2)</span>
+                      </label>
+                      <select
+                        required
+                        value={addFormData.homeTeamId}
+                        onChange={(e) => setAddFormData({ ...addFormData, homeTeamId: e.target.value })}
+                        className="w-full bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500 cursor-pointer"
+                      >
+                        <option value="">Seleccionar Equipo</option>
+                        <optgroup label={`Equipos ${addFormData.category}`}>
+                          {addCategoryTeams.map(t => (
+                            <option key={t.id} value={t.id}>
+                              {formatTeamName(t.name)}{teamsPlayingInTargetJornada.has(t.id) ? ` (Ya juega J${addFormData.jornada})` : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                        {teams.filter(t => t.category !== addFormData.category).length > 0 && (
+                          <optgroup label="Otras Categorías">
+                            {teams.filter(t => t.category !== addFormData.category).map(t => (
+                              <option key={t.id} value={t.id}>
+                                {formatTeamName(t.name)} ({t.category})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Date & Time */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Fecha</label>
+                    <input
+                      type="date"
+                      required
+                      value={addFormData.date}
+                      onChange={(e) => setAddFormData({ ...addFormData, date: e.target.value })}
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Horario</label>
+                      <button
+                        type="button"
+                        onClick={() => setIsCustomAddTime(!isCustomAddTime)}
+                        className="text-[10px] text-teal-600 dark:text-teal-400 font-bold hover:underline cursor-pointer"
+                      >
+                        {isCustomAddTime ? 'De lista' : '+ Horario libre'}
+                      </button>
+                    </div>
+                    {isCustomAddTime ? (
+                      <input
+                        type="time"
+                        required
+                        value={addFormData.time}
+                        onChange={(e) => setAddFormData({ ...addFormData, time: e.target.value })}
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                      />
+                    ) : (
+                      <select
+                        value={addFormData.time}
+                        onChange={(e) => setAddFormData({ ...addFormData, time: e.target.value })}
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                      >
+                        {RANDOMIZER_TIMES.map(t => (
+                          <option key={t.value} value={t.value}>{t.label}</option>
+                        ))}
+                        {!RANDOMIZER_TIMES.some(t => t.value === addFormData.time) && addFormData.time && (
+                          <option value={addFormData.time}>{addFormData.time} hrs</option>
+                        )}
+                      </select>
+                    )}
+                  </div>
+                </div>
+
+                {/* Campo */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                      Campo ({addFormData.category})
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setIsCustomAddField(!isCustomAddField)}
+                      className="text-[10px] text-teal-600 dark:text-teal-400 font-bold hover:underline cursor-pointer"
+                    >
+                      {isCustomAddField ? 'Elegir de lista' : '+ Otro campo'}
+                    </button>
+                  </div>
+                  {isCustomAddField ? (
+                    <>
+                      <input
+                        type="text"
+                        required
+                        placeholder="Ej. Campo del Valle"
+                        list="add-fields-datalist"
+                        value={addFormData.field}
+                        onChange={(e) => setAddFormData({ ...addFormData, field: e.target.value })}
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-2.5 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                      />
+                      <datalist id="add-fields-datalist">
+                        {allKnownFields.map(f => <option key={f} value={f} />)}
+                      </datalist>
+                    </>
+                  ) : (
+                    <select
+                      value={addFormData.field}
+                      onChange={(e) => setAddFormData({ ...addFormData, field: e.target.value })}
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-2.5 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    >
+                      {addCategoryFields.map(f => (
+                        <option key={f} value={f}>{f}</option>
+                      ))}
+                      {addFormData.field && !addCategoryFields.includes(addFormData.field) && (
+                        <option value={addFormData.field}>{addFormData.field}</option>
+                      )}
+                    </select>
+                  )}
+                </div>
+
+                <div className="flex gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    disabled={isSavingAdditionalGame}
+                    onClick={() => setShowAddAdditionalGame(false)}
+                    className="flex-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold py-3 rounded-xl transition-all text-xs uppercase tracking-wider cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingAdditionalGame}
+                    className="flex-1 bg-teal-600 hover:bg-teal-700 text-white font-black py-3 rounded-xl transition-all text-xs uppercase tracking-wider shadow-lg shadow-teal-600/25 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  >
+                    {isSavingAdditionalGame ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Guardando...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-4 h-4" />
+                        <span>
+                          {pendingActionMode === 'move_pending' && selectedPendingGameId
+                            ? `Reprogramar a J${addFormData.jornada}`
+                            : `Agregar a Jornada ${addFormData.jornada}`}
+                        </span>
+                      </>
+                    )}
                   </button>
                 </div>
               </form>

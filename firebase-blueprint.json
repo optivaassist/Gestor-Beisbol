@@ -119,7 +119,22 @@
         "bookImageUrl": { "type": "string", "description": "Scorebook image Data URL or link" },
         "bookUploadedAt": { "type": "string", "description": "ISO timestamp of upload" },
         "bookUploadedBy": { "type": "string", "description": "Name or email of user who uploaded" },
-        "boxScore": { "type": "object", "description": "AI extracted or edited baseball box score with player names, batting lines, and team totals" }
+        "boxScore": { "type": "object", "description": "AI extracted or edited baseball box score with player names, batting lines, and team totals" },
+        "pitchingBoxScore": { "type": "object", "description": "Pitching box score with pitchers, pitch counts, and per-team locks" },
+        "scorebooks": { "type": "object", "description": "Metadata for uploaded scorebook sheets" },
+        "scoreLocked": { "type": "boolean", "description": "Whether the official game score is locked against accidental changes" },
+        "scoreLockedAt": { "type": "string", "description": "ISO timestamp when score was locked" },
+        "scoreLockedBy": { "type": "string", "description": "User who locked the score" },
+        "boxScoreLocks": {
+          "type": "object",
+          "description": "Independent lock state per team box score sheet (awayBatting, homeBatting, awayPitching, homePitching)",
+          "properties": {
+            "awayBatting": { "type": "boolean" },
+            "homeBatting": { "type": "boolean" },
+            "awayPitching": { "type": "boolean" },
+            "homePitching": { "type": "boolean" }
+          }
+        }
       },
       "required": ["leagueId", "homeTeamId", "awayTeamId", "date", "status"]
     },

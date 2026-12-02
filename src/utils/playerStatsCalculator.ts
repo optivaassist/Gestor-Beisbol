@@ -1,5 +1,5 @@
 import { Player, Game, Team } from '../types';
-import { parseBattingPerformance } from './scorebookUtils';
+import { parseBattingPerformance, matchTeamNameWithAliases } from './scorebookUtils';
 
 export interface PlayerGameLog {
   gameId: string;
@@ -244,6 +244,8 @@ export function calculatePlayerAccumulatedStats(
   const playerGames = allGames.filter(g => 
     g.homeTeamId === player.teamId || 
     g.awayTeamId === player.teamId ||
+    matchTeamNameWithAliases(g.homeTeamName, teamName) ||
+    matchTeamNameWithAliases(g.awayTeamName, teamName) ||
     normalizeStr(g.homeTeamName) === normalizeStr(teamName) ||
     normalizeStr(g.awayTeamName) === normalizeStr(teamName)
   );
@@ -252,7 +254,9 @@ export function calculatePlayerAccumulatedStats(
   playerGames.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
   for (const game of playerGames) {
-    const isHome = game.homeTeamId === player.teamId || normalizeStr(game.homeTeamName) === normalizeStr(teamName);
+    const isHome = game.homeTeamId === player.teamId || 
+      matchTeamNameWithAliases(game.homeTeamName, teamName) ||
+      normalizeStr(game.homeTeamName) === normalizeStr(teamName);
     const opponentName = isHome ? game.awayTeamName : game.homeTeamName;
     const teamScore = isHome ? (game.score?.home ?? 0) : (game.score?.away ?? 0);
     const opponentScore = isHome ? (game.score?.away ?? 0) : (game.score?.home ?? 0);
@@ -280,14 +284,28 @@ export function calculatePlayerAccumulatedStats(
     let isWinningPitcher = false;
     let isLosingPitcher = false;
 
-    // 1. Check box score if game has digitized scorebook and is completed
-    if (isCompleted && game.boxScore?.teams) {
-      const gameTeam = game.boxScore.teams.find(t => 
-        (isHome && t.teamType === 'home') || 
-        (!isHome && t.teamType === 'away') ||
+    // 1. Check box score if game has digitized scorebook
+    if (game.boxScore?.teams && game.boxScore.teams.length > 0) {
+      // Find game team with priority:
+      // 1. Match by name or known aliases
+      let gameTeam = game.boxScore.teams.find(t => 
+        matchTeamNameWithAliases(t.teamName, teamName) ||
         normalizeStr(t.teamName).includes(normalizeStr(teamName)) ||
         normalizeStr(teamName).includes(normalizeStr(t.teamName))
       );
+
+      // 2. If not found or team batters list doesn't match this player, check if any team has this player
+      if (!gameTeam || (gameTeam.batters && !matchBatterToPlayer(player, gameTeam.batters))) {
+        const teamWithPlayer = game.boxScore.teams.find(t => t.batters && matchBatterToPlayer(player, t.batters));
+        if (teamWithPlayer) {
+          gameTeam = teamWithPlayer;
+        } else if (!gameTeam) {
+          gameTeam = game.boxScore.teams.find(t => 
+            (isHome && t.teamType === 'home') || 
+            (!isHome && t.teamType === 'away')
+          );
+        }
+      }
 
       if (gameTeam?.batters) {
         const foundBatter = matchBatterToPlayer(player, gameTeam.batters);
@@ -301,7 +319,7 @@ export function calculatePlayerAccumulatedStats(
             foundBatter.hr
           );
 
-          if (!parsed.isDnp && foundBatter.order !== 0) {
+          if (!parsed.isDnp && (foundBatter.order !== 0 || parsed.ab > 0 || parsed.h > 0 || parsed.hr > 0)) {
             played = true;
             gamesPlayedInBoxScore++;
             battingLine = parsed.battingLine;
@@ -332,14 +350,26 @@ export function calculatePlayerAccumulatedStats(
       }
     }
 
-    // 2. Check pitching box score if game has pitching data and is completed
-    if (isCompleted && game.pitchingBoxScore?.teams) {
-      const pTeam = game.pitchingBoxScore.teams.find(t => 
-        (isHome && t.teamType === 'home') || 
-        (!isHome && t.teamType === 'away') ||
+    // 2. Check pitching box score if game has pitching data
+    if (game.pitchingBoxScore?.teams && game.pitchingBoxScore.teams.length > 0) {
+      let pTeam = game.pitchingBoxScore.teams.find(t => 
+        matchTeamNameWithAliases(t.teamName, teamName) ||
         normalizeStr(t.teamName).includes(normalizeStr(teamName)) ||
         normalizeStr(teamName).includes(normalizeStr(t.teamName))
       );
+
+      if (!pTeam || (pTeam.pitchers && !matchPitcherToPlayer(player, pTeam.pitchers))) {
+        const teamWithPitcher = game.pitchingBoxScore.teams.find(t => t.pitchers && matchPitcherToPlayer(player, t.pitchers));
+        if (teamWithPitcher) {
+          pTeam = teamWithPitcher;
+        } else if (!pTeam) {
+          pTeam = game.pitchingBoxScore.teams.find(t => 
+            (isHome && t.teamType === 'home') || 
+            (!isHome && t.teamType === 'away')
+          );
+        }
+      }
+
       if (pTeam?.pitchers) {
         const foundPitcher = matchPitcherToPlayer(player, pTeam.pitchers);
         if (foundPitcher) {

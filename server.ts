@@ -22,13 +22,21 @@ const getAppDirname = () => {
 };
 const __dirname = getAppDirname();
 
-async function startServer() {
-  const app = express();
-  const PORT = 3000;
+export const app = express();
+const PORT = 3000;
 
-  // Middleware for parsing JSON with support for large image payloads (up to 50mb)
+// Middleware for parsing JSON with support for large image payloads (up to 50mb)
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+  // Explicitly prevent browser, CDN, proxy, or service worker caching of API endpoints
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Surrogate-Control', 'no-store');
+    next();
+  });
 
   // Middleware to catch body-parser errors (like 413 entity too large) and guarantee JSON response
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -173,42 +181,44 @@ Los anotadores de béisbol suelen escribir abreviaturas, apodos o ciudades en lo
 Identifica diligentemente cuál es el Visitante y cuál el Local comparando con los equipos oficiales del partido.
 
 ======================================================================
-REGLA SUPREMA Y OBLIGATORIA: BUSCA ÚNICAMENTE LA PLUMA HASTA LA DERECHA
+REGLAS MAESTRAS DE EXTRACCIÓN DE BATEO (AB, H, R, RBI, BB, SO, HR):
 ======================================================================
-🚨 ATENCIÓN ANOTADOR: EN TODOS LOS LIBROS DE TODOS LOS EQUIPOS:
-PARA CALCULAR LOS TURNOS AL BAT (AB) Y LOS HITS (H):
-👉 DISCRIMINA LAS ENTRADAS DEL LIBRO Y SOLO BUSCA EL NOMBRE Y EL DATO ESCRITO EN PLUMA HASTA LA DERECHA DE CADA JUGADOR.
-👉 TOMA LOS DATOS DE BATEO DE LA PARTE DERECHA DEL SCORE DE CADA JUGADOR. ESTÁ ESCRITO CON PLUMA, DICE POR EJEMPLO 2X0 QUE SIGNIFICA DOS TURNOS 0 HITS. TIENES QUE VER ESE DATO ESCRITO EN PLUMA Y SOLO TOMAR ESE.
-👉 ¡SI NO ESTÁ ESCRITO CON PLUMA ENTONCES ESCRIBE "Dato no disponible" PERO NO INVENTES NÚMEROS!
+🚨 ANOTADOR EXPERTO: DEBES EXTRAER CON MÁXIMA FIDELIDAD LAS ESTADÍSTICAS DE CADA JUGADOR QUE HAYA PARTICIPADO. NUNCA DEJES EN CEROS A UN JUGADOR QUE HAYA BATEADO O JUGADO.
 
-1. PROHIBICIÓN TOTAL DE CONTAR DIAMANTES O ENTRADAS ("DISCRIMINA LAS ENTRADAS"):
-   - ESTÁ ESTRICTAMENTE PROHIBIDO mirar, contar o sumar los recuadros de las entradas (1, 2, 3, 4, 5, 6, 7...) o los diamantes impresos para calcular o deducir AB o H.
-   - NO deduzcas estos valores de las apariciones al plato ni de columnas intermedias.
-   - El anotador oficial ya hizo el conteo oficial y lo escribió A MANO CON PLUMA en el margen derecho de cada fila (ejemplos: "2x0", "4x0", "3x0", "3x1", "4x0", "3x1", "1x0", "2x1", "2x0").
+SIGUE ESTE ORDEN DE PRIORIDAD PARA EXTRAER TURNOS AL BAT (AB) Y HITS (H):
 
-2. INTERPRETACIÓN ESTRICTA DE LA PLUMA (HASTA LA DERECHA):
-   - Formatos "2x0", "3x1", "4-0", etc.:
-     * AB (Turnos al Bat) = PRIMER número (antes de 'x' o '-')
-     * H (Hits) = SEGUNDO número (después de 'x' o '-')
-     * Ejemplo crucial en este libro: JORGE COTA tiene escrito con pluma hasta la derecha "2 X 0" (con 3BB abajo) => ab: 2, h: 0, battingLine: "2x0". ¡El primer número es claramente un 2 (NO un 4, NO un 5)!
-     * BERNARDO PARTIDA: "4 X 0" => ab: 4, h: 0, battingLine: "4x0"
-     * AXEL VALLES: "3 X 0" => ab: 3, h: 0, battingLine: "3x0"
-     * MARCO FELIX: "3 X 1" => ab: 3, h: 1, battingLine: "3x1"
-     * EZRA BETANCOURT: "4 X 0" => ab: 4, h: 0, battingLine: "4x0"
-     * JORGE FIERROS: "3 X 1" => ab: 3, h: 1, battingLine: "3x1"
-     * SANTY SANTOS: "1 X 0" => ab: 1, h: 0, battingLine: "1x0"
-     * ISAAC GUERRERO: "3 X 0" => ab: 3, h: 0, battingLine: "3x0"
-     * SEBAS MARQUEZ: "1 X 0" => ab: 1, h: 0, battingLine: "1x0"
-     * TIAN VANEGAS: "3 X 1" => ab: 3, h: 1, battingLine: "3x1"
-     * ALVARO QUIRO: "2 X 1" => ab: 2, h: 1, battingLine: "2x1"
-     * EDUARDO MENDOZA: "2 X 0" => ab: 2, h: 0, battingLine: "2x0"
+1. PRIORIDAD 1: ANOTACIÓN DE RESUMEN DEL ANOTADOR (MARGEN DERECHO O JUNTO AL NOMBRE):
+   - En muchos libros el anotador escribe a mano con pluma o lápiz en el margen derecho el resumen individual de bateo (formatos: "2x0", "3x1", "4-0", "4-2", "1x1", "2-0", "1x0", "de 4-2", "3x0").
+   - En este formato:
+     * El PRIMER número es Turnos al Bat (AB)
+     * El SEGUNDO número es Hits conectados (H)
+     * Ejemplos: "2x0" o "2-0" => AB: 2, H: 0, battingLine: "2x0". "3x1" => AB: 3, H: 1. "4x0" => AB: 4, H: 0.
+   - Si esta anotación en pluma o lápiz está presente, tómala como referencia principal para AB y H.
 
-3. REGLA ESTRICTA SI NO ESTÁ ESCRITO CON PLUMA ("Dato no disponible"):
-   - 👉 SI NO ESTÁ ESCRITO CON PLUMA EN EL MARGEN DERECHO O NO ESTÁ LEGIBLE:
-     Escribe obligatoriamente en battingLine: "Dato no disponible", con ab: 0 y h: 0.
-   - 👉 SI EL JUGADOR NO APARECE EN EL LIBRO (no jugó):
-     Escribe en battingLine: "No jugó", order: 0, ab: 0, h: 0.
-   - ¡NO INVENTES NÚMEROS! Solo toma lo que esté escrito en pluma hasta la derecha.
+2. PRIORIDAD 2: COLUMNAS DE RESUMEN / TOTALES DEL BOX SCORE:
+   - Si el libro no tiene anotación en el margen derecho, o si tiene columnas de resumen al final de la fila (encabezados como AB, VB, R, C, H, 2B, 3B, HR, RBI, CP, BB, SO, K):
+     * Lee directamente los números registrados en esas columnas para cada jugador.
+     * AB = columna AB o VB (veces al bate)
+     * H = columna H (hits)
+     * R = columna R o C (carreras)
+     * RBI = columna RBI o CP (carreras producidas)
+     * BB = columna BB (bases por bolas)
+     * SO = columna SO o K (ponches)
+     * HR = columna HR (jonrones)
+
+3. PRIORIDAD 3: CONTEO DE DIAMANTES Y ENTRADAS NUMERADAS (1 a 7+):
+   - Si no hay resumen en el margen ni columnas totales llenas, analiza los recuadros de cada entrada donde el bateador tuvo turnos:
+     * Cuenta como Turno Oficial (AB): todo hit (1B, 2B, 3B, HR), todo out de campo (ej. 6-3, 4-3, F8, F9, L4) y todo ponche (K o K invertida). NO cuentes como AB las bases por bolas (BB) ni sacrificios.
+     * Cuenta como Hit (H): 1B, 2B, 3B y cuadrangulares (HR).
+     * Cuenta Carreras (R): diamante completamente marcado o iluminado indicando carrera anotada.
+     * Cuenta Ponches (SO/K) y Bases por Bolas (BB).
+
+4. DIFERENCIACIÓN CLARA: QUIÉNES JUGARON VS QUIÉNES NO JUGARON:
+   - Jugadores que JUGARON: Cualquier jugador que aparezca en el libro con un turno al bate, anotación de entrada, posición defensiva (ej. SS, 1B, CF, P, DH) o en el orden al bat.
+     * Asígnale su orden correspondiente (1, 2, 3...) y sus estadísticas reales.
+     * NUNCA pongas en 'No jugó' ni en 0 turnos a un jugador que participó en el partido.
+   - Jugadores que NO JUGARON: Únicamente aquellos jugadores de la cédula oficial que NO aparecen con participación ni turnos en el libro.
+     * Para ellos: order: 0, battingLine: "No jugó", ab: 0, r: 0, h: 0, rbi: 0, bb: 0, so: 0, hr: 0, avg: ".000", extraNotes: "No jugó".
 
 4. DETECCIÓN DE JONRONES (HR / JONRÓN)
    - Revisa minuciosamente todo el libro de anotación para identificar las marcas "HR", "H.R." o la palabra "jonrón" / "cuadrangular", aunque aparezcan fuera de la anotación numérica del jugador (por ejemplo en el recuadro de la entrada donde bateó, en notas al pie o junto a su nombre).
@@ -470,43 +480,51 @@ REGLAS ESTRICTAS DE ASIGNACIÓN:
 
       const responseSchema = isPitching ? pitchingResponseSchema : battingResponseSchema;
 
-      // Resilient model fallback list (fastest and most capable first)
-      const MODELS_TO_TRY = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
+      // Resilient model fallback list: gemini-flash-latest is the flagship multimodal model for vision OCR
+      const MODELS_TO_TRY = ['gemini-flash-latest', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
       let lastError: any = null;
       let parsedData: any = null;
 
       for (const currentModel of MODELS_TO_TRY) {
-        try {
-          console.log(`Intentando analizar libro con modelo: ${currentModel}...`);
-          const response = await ai.models.generateContent({
-            model: currentModel,
-            contents: contents,
-            config: {
-              responseMimeType: "application/json",
-              responseSchema: responseSchema,
-              temperature: 0.1,
-            },
-          });
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            console.log(`Intentando analizar libro con modelo: ${currentModel} (intento ${attempt})...`);
+            const response = await ai.models.generateContent({
+              model: currentModel,
+              contents: contents,
+              config: {
+                responseMimeType: "application/json",
+                responseSchema: responseSchema,
+                temperature: 0.1,
+              },
+            });
 
-          const rawText = response.text || "{}";
-          const cleanJsonText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
-          parsedData = JSON.parse(cleanJsonText);
-          console.log(`Análisis de libro completado exitosamente con ${currentModel}`);
-          break;
-        } catch (err: any) {
-          lastError = err;
-          console.warn(`Error analizando libro con modelo ${currentModel}: ${err?.message || err}`);
+            const rawText = response.text || "{}";
+            const cleanJsonText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+            const tempParsed = JSON.parse(cleanJsonText);
+            if (tempParsed && Array.isArray(tempParsed.teams) && tempParsed.teams.length > 0) {
+              parsedData = tempParsed;
+              console.log(`Análisis de libro completado exitosamente con ${currentModel} en intento ${attempt}`);
+              break;
+            }
+          } catch (err: any) {
+            lastError = err;
+            console.warn(`Error analizando libro con modelo ${currentModel} (intento ${attempt}): ${err?.message || err}`);
 
-          const isHighDemandOrQuota =
-            err?.message?.includes('503') ||
-            err?.message?.includes('UNAVAILABLE') ||
-            err?.message?.includes('high demand') ||
-            err?.message?.includes('429') ||
-            err?.message?.includes('RESOURCE_EXHAUSTED');
+            const isHighDemandOrQuota =
+              err?.message?.includes('503') ||
+              err?.message?.includes('UNAVAILABLE') ||
+              err?.message?.includes('high demand') ||
+              err?.message?.includes('429') ||
+              err?.message?.includes('RESOURCE_EXHAUSTED');
 
-          if (isHighDemandOrQuota) {
-            await new Promise((resolve) => setTimeout(resolve, 1200));
+            if (isHighDemandOrQuota || attempt < 2) {
+              await new Promise((resolve) => setTimeout(resolve, 1500));
+            }
           }
+        }
+        if (parsedData && Array.isArray(parsedData.teams) && parsedData.teams.length > 0) {
+          break;
         }
       }
 
@@ -764,26 +782,10 @@ REGLAS ESTRICTAS DE ASIGNACIÓN:
           const penRegex = /(?:de\s+)?(\d+)\s*(?:[xX\-\/\*:\.]|por|a)\s*(\d+)/i;
           const penMatch = rawNotes.match(penRegex) || rawLine.match(penRegex) || combinedNotation.match(penRegex);
 
-          const isNotAvailable =
-            rawLine.toLowerCase().includes('dato no disponible') ||
-            rawLine.toLowerCase().includes('no disponible') ||
-            rawNotes.toLowerCase().includes('dato no disponible') ||
-            rawNotes.toLowerCase().includes('no disponible');
-
-          const isNoLegible =
-            rawLine.toLowerCase().includes('no legible') ||
-            rawLine.toLowerCase().includes('ilegible') ||
-            rawNotes.toLowerCase().includes('no legible') ||
-            rawNotes.toLowerCase().includes('ilegible') ||
-            isNotAvailable;
-
           let abVal = Number.isFinite(Number(aiBatter.ab)) ? Math.max(0, Number(aiBatter.ab)) : 0;
           let hVal = Number.isFinite(Number(aiBatter.h)) ? Math.max(0, Number(aiBatter.h)) : 0;
 
-          if (isNoLegible) {
-            abVal = 0;
-            hVal = 0;
-          } else if (penMatch) {
+          if (penMatch) {
             // First number = AB (turnos al bate), Second number = H (hits)
             const penAb = parseInt(penMatch[1], 10);
             const penH = parseInt(penMatch[2], 10);
@@ -806,24 +808,32 @@ REGLAS ESTRICTAS DE ASIGNACIÓN:
             abVal = Math.max(abVal, hVal);
           }
 
-          const isDnp =
-            rawLine.toLowerCase().includes('no jug') ||
-            rawNotes.toLowerCase().includes('no jug') ||
-            (abVal === 0 && hVal === 0 && (rawLine === 'No jugó' || rawLine === '-' || rawLine === ''));
+          const rVal = Number.isFinite(Number(aiBatter.r)) ? Math.max(0, Number(aiBatter.r)) : 0;
+          const rbiVal = Number.isFinite(Number(aiBatter.rbi)) ? Math.max(0, Number(aiBatter.rbi)) : 0;
+          const bbVal = Number.isFinite(Number(aiBatter.bb)) ? Math.max(0, Number(aiBatter.bb)) : 0;
+          const soVal = Number.isFinite(Number(aiBatter.so)) ? Math.max(0, Number(aiBatter.so)) : 0;
+          const orderNum = Number(aiBatter.order) || 0;
+
+          // DNP check: Only true if explicitly indicated as "No jugó" AND has zero offensive stats/order
+          const hasDnpText = rawLine.toLowerCase().includes('no jug') || rawNotes.toLowerCase().includes('no jug');
+          const hasAnyStat = abVal > 0 || hVal > 0 || rVal > 0 || rbiVal > 0 || bbVal > 0 || soVal > 0 || hrVal > 0;
+          const isDnp = hasDnpText || (!hasAnyStat && (orderNum === 0 || rawLine === 'No jugó'));
 
           let finalBattingLine = 'No jugó';
           if (!isDnp) {
-            if (isNotAvailable) {
-              finalBattingLine = 'Dato no disponible';
-            } else if (isNoLegible) {
-              finalBattingLine = 'No legible';
-            } else if (rawLine.includes('x') || rawLine.includes('X')) {
+            if (rawLine.includes('x') || rawLine.includes('X')) {
               finalBattingLine = `${abVal}x${hVal}`;
+            } else if (abVal > 0 || hVal > 0) {
+              finalBattingLine = `de ${abVal}-${hVal}`;
+            } else if (bbVal > 0 || rVal > 0) {
+              finalBattingLine = `de 0-0`;
+            } else if (rawLine && !rawLine.toLowerCase().includes('no jug')) {
+              finalBattingLine = rawLine;
             } else {
               finalBattingLine = `de ${abVal}-${hVal}`;
             }
           }
-          const batterAvg = (!isDnp && !isNoLegible && abVal > 0) ? (hVal / abVal).toFixed(3).replace(/^0/, '') : '.000';
+          const batterAvg = (!isDnp && abVal > 0) ? (hVal / abVal).toFixed(3).replace(/^0/, '') : '.000';
 
           let notesClean = rawNotes;
           if (hrVal > 0 && !notesClean.toUpperCase().includes('HR') && !notesClean.toUpperCase().includes('JONRON')) {
@@ -1293,23 +1303,29 @@ Devuelve TODOS los jugadores de la cédula en el esquema JSON configurado.`;
   });
 
   // Vite middleware for development
-  if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+  export async function startServer() {
+    if (process.env.NODE_ENV !== "production") {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.join(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`Server running on http://localhost:${PORT}`);
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on http://localhost:${PORT}`);
-  });
-}
+  // Only auto-start standalone listener when not in Vercel serverless environment
+  if (!process.env.VERCEL) {
+    startServer();
+  }
 
-startServer();
+  export default app;

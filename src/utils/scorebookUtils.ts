@@ -110,9 +110,9 @@ function compressImageToDataUrl(file: File): Promise<{ dataUrl: string; thumbnai
       const img = new Image();
       img.src = e.target?.result as string;
       img.onload = () => {
-        // 1. Full image for OCR and viewing (max 1280px)
-        const MAX_WIDTH = 1280;
-        const MAX_HEIGHT = 1280;
+        // 1. Full image for OCR and viewing (max 1920px for crystal-clear handwriting)
+        const MAX_WIDTH = 1920;
+        const MAX_HEIGHT = 1920;
         let width = img.width;
         let height = img.height;
 
@@ -141,24 +141,24 @@ function compressImageToDataUrl(file: File): Promise<{ dataUrl: string; thumbnai
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
 
-        let quality = 0.68;
+        let quality = 0.82;
         let dataUrl = canvas.toDataURL('image/jpeg', quality);
 
-        // If dataUrl exceeds ~350KB (which can approach Firestore limit if duplicated), step down quality
-        if (dataUrl.length > 400000) {
-          quality = 0.52;
+        // Subcollection limit is 1MB. Keep payload comfortably around 400-600KB without blurring handwriting
+        if (dataUrl.length > 750000) {
+          quality = 0.72;
           dataUrl = canvas.toDataURL('image/jpeg', quality);
         }
-        if (dataUrl.length > 480000) {
+        if (dataUrl.length > 900000) {
           const sCanvas = document.createElement('canvas');
-          sCanvas.width = Math.round(width * 0.75);
-          sCanvas.height = Math.round(height * 0.75);
+          sCanvas.width = Math.round(width * 0.85);
+          sCanvas.height = Math.round(height * 0.85);
           const sCtx = sCanvas.getContext('2d');
           if (sCtx) {
             sCtx.fillStyle = '#FFFFFF';
             sCtx.fillRect(0, 0, sCanvas.width, sCanvas.height);
             sCtx.drawImage(img, 0, 0, sCanvas.width, sCanvas.height);
-            dataUrl = sCanvas.toDataURL('image/jpeg', 0.50);
+            dataUrl = sCanvas.toDataURL('image/jpeg', 0.68);
           }
         }
 
@@ -499,15 +499,70 @@ export function reconcileBoxScore(
   homeTeamName: string,
   awayTeamName: string,
   homeRoster: Player[],
-  awayRoster: Player[]
+  awayRoster: Player[],
+  lockedTeams?: { away?: boolean; home?: boolean }
 ): GameBoxScoreData {
   if (!boxScore || !boxScore.teams) return boxScore;
 
+  // Helper to count how many batters in a team array match a given roster
+  const countRosterHits = (batters: any[], roster: Player[]) => {
+    if (!batters || !roster || roster.length === 0) return 0;
+    let hits = 0;
+    for (const b of batters) {
+      const bn = normalizeStr(b?.name || '');
+      if (!bn || bn.includes('ilegible') || bn === '-' || bn === '?') continue;
+      const bParts = bn.split(' ').filter(p => p.length >= 3);
+      const found = roster.some(op => {
+        const on = normalizeStr(op.name);
+        if (on === bn) return true;
+        const oParts = on.split(' ').filter(p => p.length >= 3);
+        if (oParts.some(p => bn.includes(p))) return true;
+        if (bParts.some(p => on.includes(p))) return true;
+        return false;
+      });
+      if (found) hits++;
+    }
+    return hits;
+  };
+
+  const nonEmptyTeamsCount = boxScore.teams.filter(t => (t.batters || []).length > 0).length;
+
   const updatedTeams: TeamBoxScore[] = boxScore.teams.map((team, idx): TeamBoxScore => {
-    const isHome =
-      team.teamType === 'home' ||
-      matchTeamNameWithAliases(team.teamName, homeTeamName) ||
-      (!team.teamType && idx === 1);
+    const matchesAway = matchTeamNameWithAliases(team.teamName, awayTeamName);
+    const matchesHome = matchTeamNameWithAliases(team.teamName, homeTeamName);
+
+    let isHome = false;
+    if (matchesHome && !matchesAway) {
+      isHome = true;
+    } else if (matchesAway && !matchesHome) {
+      isHome = false;
+    } else if (team.teamType === 'home') {
+      isHome = true;
+    } else if (team.teamType === 'away') {
+      isHome = false;
+    } else {
+      isHome = idx === 1;
+    }
+
+    // Cross-check against rosters if single non-empty sheet was mislabeled by AI or uploaded inverted
+    if (!team.locked && (team.batters || []).length >= 3 && nonEmptyTeamsCount === 1 && homeRoster.length > 0 && awayRoster.length > 0) {
+      const homeHits = countRosterHits(team.batters, homeRoster);
+      const awayHits = countRosterHits(team.batters, awayRoster);
+      if (isHome && homeHits <= 1 && awayHits >= 3 && awayHits >= homeHits + 2) {
+        isHome = false;
+      } else if (!isHome && awayHits <= 1 && homeHits >= 3 && homeHits >= awayHits + 2) {
+        isHome = true;
+      }
+    }
+
+    const isTeamLocked = Boolean(team.locked || (isHome ? lockedTeams?.home : lockedTeams?.away));
+    if (isTeamLocked) {
+      return {
+        ...team,
+        teamType: team.teamType || (isHome ? 'home' : 'away'),
+        locked: true,
+      };
+    }
 
     const officialRoster = isHome ? homeRoster : awayRoster;
     const officialTeamName = isHome ? (homeTeamName || team.teamName || 'Equipo Local') : (awayTeamName || team.teamName || 'Equipo Visitante');
@@ -576,7 +631,40 @@ export function reconcileBoxScore(
         const jerseyNum = formatSafeStr(matched.number || aiBatter.playerNumber, '-');
         const pos = formatSafeStr(aiBatter.position || matched.position, '-');
 
+        // Clear warning note if player is now matched to official cédula
+        if (notesClean.toLowerCase().includes('no encontrado en cedula')) {
+          notesClean = isDnp ? 'No jugó' : '';
+        }
+
+        // Deduplication: if player was already added to reconciledBatters, keep the active/played one
+        const existingIdx = reconciledBatters.findIndex(rb => rb.name.toLowerCase().trim() === matched!.name.toLowerCase().trim());
+        if (existingIdx >= 0) {
+          const currentPlayed = !isDnp && (abVal > 0 || hVal > 0 || (formatSafeNum(aiBatter.order) || 0) > 0);
+          const existingPlayed = reconciledBatters[existingIdx].battingLine !== 'No jugó' && ((reconciledBatters[existingIdx].order || 0) > 0 || (reconciledBatters[existingIdx].ab || 0) > 0);
+          if (currentPlayed && !existingPlayed) {
+            reconciledBatters[existingIdx] = {
+              playerId: matched.id || aiBatter.playerId || undefined,
+              order: isDnp ? 0 : (formatSafeNum(aiBatter.order) || reconciledBatters.length + 1),
+              playerNumber: jerseyNum,
+              name: matched.name,
+              position: pos,
+              battingLine: isDnp ? 'No jugó' : parsedBattingLine,
+              ab: isDnp ? 0 : abVal,
+              r: isDnp ? 0 : formatSafeNum(aiBatter.r),
+              h: isDnp ? 0 : hVal,
+              rbi: isDnp ? 0 : formatSafeNum(aiBatter.rbi),
+              bb: isDnp ? 0 : formatSafeNum(aiBatter.bb),
+              so: isDnp ? 0 : formatSafeNum(aiBatter.so),
+              hr: isDnp ? 0 : hrVal,
+              avg: isDnp ? '.000' : avgVal,
+              extraNotes: notesClean,
+            };
+          }
+          continue;
+        }
+
         reconciledBatters.push({
+          playerId: matched.id || aiBatter.playerId || undefined,
           order: isDnp ? 0 : (formatSafeNum(aiBatter.order) || reconciledBatters.length + 1),
           playerNumber: jerseyNum,
           name: matched.name, // Strictly official name from cédula
@@ -598,7 +686,13 @@ export function reconcileBoxScore(
         const jerseyNum = formatSafeStr(aiBatter.playerNumber, '-');
         const pos = formatSafeStr(aiBatter.position, '-');
 
+        const existingIdx = reconciledBatters.findIndex(rb => rb.name.toLowerCase().trim() === assignedName.toLowerCase().trim());
+        if (existingIdx >= 0) {
+          continue;
+        }
+
         reconciledBatters.push({
+          playerId: aiBatter.playerId || undefined,
           order: isDnp ? 0 : (formatSafeNum(aiBatter.order) || reconciledBatters.length + 1),
           playerNumber: jerseyNum,
           name: assignedName,
@@ -618,10 +712,12 @@ export function reconcileBoxScore(
     }
 
     // 2. Guarantee 100% of remaining cédula players are added as "No jugó" / 0
-    if (officialRoster && officialRoster.length > 0) {
+    if (officialRoster && officialRoster.length > 0 && (team.batters && team.batters.length > 0)) {
       for (const op of officialRoster) {
-        if (!matchedOfficialIds.has(op.id || op.name)) {
+        const alreadyInReconciled = reconciledBatters.some(rb => rb.name.toLowerCase().trim() === op.name.toLowerCase().trim());
+        if (!matchedOfficialIds.has(op.id || op.name) && !alreadyInReconciled) {
           reconciledBatters.push({
+            playerId: op.id || undefined,
             order: 0,
             playerNumber: formatSafeStr(op.number, '-'),
             name: op.name, // Strictly official name from cédula
@@ -730,7 +826,8 @@ export function reconcilePitchingBoxScore(
   homeTeamName: string,
   awayTeamName: string,
   homeRoster: Player[],
-  awayRoster: Player[]
+  awayRoster: Player[],
+  lockedTeams?: { away?: boolean; home?: boolean }
 ): GamePitchingData {
   const rawTeams = pitchingData.teams || [];
 
@@ -750,6 +847,14 @@ export function reconcilePitchingBoxScore(
       if (type === 'away' && (t.teamType === 'away' || matchTeamNameWithAliases(t.teamName, awayTeamName))) return true;
       return false;
     }) || rawTeams.find(t => (type === 'away' ? t.teamType !== 'home' : t.teamType === 'home'));
+
+    if (foundTeam && (foundTeam.locked || (type === 'away' ? lockedTeams?.away : lockedTeams?.home))) {
+      return {
+        ...foundTeam,
+        teamType: type,
+        locked: true,
+      };
+    }
 
     const rawPitchers: PitcherBoxScore[] = foundTeam?.pitchers || [];
     const reconciledPitchers: PitcherBoxScore[] = [];
@@ -947,11 +1052,404 @@ export async function deleteGameScorebookFiles(gameId: string, sheetKey?: string
   }
 }
 
+export type SheetKeyType = 'awayBatting' | 'homeBatting' | 'awayPitching' | 'homePitching';
+
+/**
+ * Counts how many active batters (who actually played / batted) are in a TeamBoxScore
+ */
+export function countActiveBattersInTeam(team?: TeamBoxScore | null): number {
+  if (!team || !Array.isArray(team.batters)) return 0;
+  return team.batters.filter(b => {
+    const line = normalizeStr(b?.battingLine || '');
+    if (line.includes('no jug') || b?.order === 0) return false;
+    return (
+      (Number(b?.ab) || 0) > 0 ||
+      (Number(b?.h) || 0) > 0 ||
+      (Number(b?.r) || 0) > 0 ||
+      (Number(b?.rbi) || 0) > 0 ||
+      (Number(b?.bb) || 0) > 0 ||
+      (Number(b?.so) || 0) > 0 ||
+      (Number(b?.hr) || 0) > 0 ||
+      line.length > 0
+    );
+  }).length;
+}
+
+/**
+ * Counts how many active pitchers are in a TeamPitchingBoxScore
+ */
+export function countActivePitchersInTeam(team?: TeamPitchingBoxScore | null): number {
+  if (!team || !Array.isArray(team.pitchers)) return 0;
+  return team.pitchers.filter(p =>
+    (Number(p?.pitches) || 0) > 0 ||
+    (p?.ip && p.ip !== '0' && p.ip !== '0.0' && p.ip !== '-') ||
+    (Number(p?.so) || 0) > 0 ||
+    (Number(p?.bb) || 0) > 0 ||
+    (Number(p?.er) || 0) > 0
+  ).length;
+}
+
+/**
+ * Resolves which scorebook sheet keys actually received extracted data from an upload,
+ * detecting inverted uploads (e.g. uploaded under Visitante slot, but data belongs to Local)
+ * or two-team PDFs/images (containing both Visitante and Local).
+ */
+export function resolveUploadedSheetTargets(params: {
+  category: 'batting' | 'pitching';
+  requestedTeam: 'away' | 'home';
+  extractedBoxScore?: GameBoxScoreData | null;
+  extractedPitching?: GamePitchingData | null;
+  existingBoxScore?: GameBoxScoreData | null;
+  existingPitching?: GamePitchingData | null;
+  lockedTeams?: { away?: boolean; home?: boolean };
+}): {
+  actualKeys: SheetKeyType[];
+  mergeTargetTeam: 'away' | 'home' | undefined;
+  wasInverted: boolean;
+  detectedBothTeams: boolean;
+} {
+  const {
+    category,
+    requestedTeam,
+    extractedBoxScore,
+    extractedPitching,
+    existingBoxScore,
+    existingPitching,
+    lockedTeams,
+  } = params;
+  const requestedKey: SheetKeyType =
+    category === 'batting'
+      ? (requestedTeam === 'home' ? 'homeBatting' : 'awayBatting')
+      : (requestedTeam === 'home' ? 'homePitching' : 'awayPitching');
+
+  if (category === 'batting') {
+    const awayCount = countActiveBattersInTeam(extractedBoxScore?.teams?.find(t => t.teamType === 'away'));
+    const homeCount = countActiveBattersInTeam(extractedBoxScore?.teams?.find(t => t.teamType === 'home'));
+
+    const existingAway = existingBoxScore?.teams?.find(t => t.teamType === 'away');
+    const existingHome = existingBoxScore?.teams?.find(t => t.teamType === 'home');
+    const awayLocked = Boolean(existingAway?.locked || lockedTeams?.away);
+    const homeLocked = Boolean(existingHome?.locked || lockedTeams?.home);
+    const existingAwayActive = countActiveBattersInTeam(existingAway);
+    const existingHomeActive = countActiveBattersInTeam(existingHome);
+
+    if (awayCount > 0 && homeCount > 0) {
+      // If user explicitly targeted Home and Away already exists or is locked, ONLY update Home
+      if (requestedTeam === 'home' && !homeLocked && (awayLocked || existingAwayActive > 0)) {
+        return {
+          actualKeys: ['homeBatting'],
+          mergeTargetTeam: 'home',
+          wasInverted: false,
+          detectedBothTeams: false,
+        };
+      }
+      // If user explicitly targeted Away and Home already exists or is locked, ONLY update Away
+      if (requestedTeam === 'away' && !awayLocked && (homeLocked || existingHomeActive > 0)) {
+        return {
+          actualKeys: ['awayBatting'],
+          mergeTargetTeam: 'away',
+          wasInverted: false,
+          detectedBothTeams: false,
+        };
+      }
+      // If one side is locked and the other isn't, route exclusively to the unlocked side
+      if (awayLocked && !homeLocked) {
+        return {
+          actualKeys: ['homeBatting'],
+          mergeTargetTeam: 'home',
+          wasInverted: requestedTeam === 'away',
+          detectedBothTeams: false,
+        };
+      }
+      if (homeLocked && !awayLocked) {
+        return {
+          actualKeys: ['awayBatting'],
+          mergeTargetTeam: 'away',
+          wasInverted: requestedTeam === 'home',
+          detectedBothTeams: false,
+        };
+      }
+      return {
+        actualKeys: ['awayBatting', 'homeBatting'],
+        mergeTargetTeam: undefined,
+        wasInverted: false,
+        detectedBothTeams: true,
+      };
+    }
+    if (awayCount === 0 && homeCount > 0) {
+      return {
+        actualKeys: ['homeBatting'],
+        mergeTargetTeam: 'home',
+        wasInverted: requestedTeam === 'away',
+        detectedBothTeams: false,
+      };
+    }
+    if (awayCount > 0 && homeCount === 0) {
+      return {
+        actualKeys: ['awayBatting'],
+        mergeTargetTeam: 'away',
+        wasInverted: requestedTeam === 'home',
+        detectedBothTeams: false,
+      };
+    }
+    return {
+      actualKeys: [requestedKey],
+      mergeTargetTeam: requestedTeam,
+      wasInverted: false,
+      detectedBothTeams: false,
+    };
+  }
+
+  // Pitching
+  const awayPitch = countActivePitchersInTeam(extractedPitching?.teams?.find(t => t.teamType === 'away'));
+  const homePitch = countActivePitchersInTeam(extractedPitching?.teams?.find(t => t.teamType === 'home'));
+
+  const existingAwayP = existingPitching?.teams?.find(t => t.teamType === 'away');
+  const existingHomeP = existingPitching?.teams?.find(t => t.teamType === 'home');
+  const awayPLocked = Boolean(existingAwayP?.locked || lockedTeams?.away);
+  const homePLocked = Boolean(existingHomeP?.locked || lockedTeams?.home);
+  const existingAwayPActive = countActivePitchersInTeam(existingAwayP);
+  const existingHomePActive = countActivePitchersInTeam(existingHomeP);
+
+  if (awayPitch > 0 && homePitch > 0) {
+    if (requestedTeam === 'home' && !homePLocked && (awayPLocked || existingAwayPActive > 0)) {
+      return {
+        actualKeys: ['homePitching'],
+        mergeTargetTeam: 'home',
+        wasInverted: false,
+        detectedBothTeams: false,
+      };
+    }
+    if (requestedTeam === 'away' && !awayPLocked && (homePLocked || existingHomePActive > 0)) {
+      return {
+        actualKeys: ['awayPitching'],
+        mergeTargetTeam: 'away',
+        wasInverted: false,
+        detectedBothTeams: false,
+      };
+    }
+    if (awayPLocked && !homePLocked) {
+      return {
+        actualKeys: ['homePitching'],
+        mergeTargetTeam: 'home',
+        wasInverted: requestedTeam === 'away',
+        detectedBothTeams: false,
+      };
+    }
+    if (homePLocked && !awayPLocked) {
+      return {
+        actualKeys: ['awayPitching'],
+        mergeTargetTeam: 'away',
+        wasInverted: requestedTeam === 'home',
+        detectedBothTeams: false,
+      };
+    }
+    return {
+      actualKeys: ['awayPitching', 'homePitching'],
+      mergeTargetTeam: undefined,
+      wasInverted: false,
+      detectedBothTeams: true,
+    };
+  }
+  if (awayPitch === 0 && homePitch > 0) {
+    return {
+      actualKeys: ['homePitching'],
+      mergeTargetTeam: 'home',
+      wasInverted: requestedTeam === 'away',
+      detectedBothTeams: false,
+    };
+  }
+  if (awayPitch > 0 && homePitch === 0) {
+    return {
+      actualKeys: ['awayPitching'],
+      mergeTargetTeam: 'away',
+      wasInverted: requestedTeam === 'home',
+      detectedBothTeams: false,
+    };
+  }
+  return {
+    actualKeys: [requestedKey],
+    mergeTargetTeam: requestedTeam,
+    wasInverted: false,
+    detectedBothTeams: false,
+  };
+}
+
+/**
+ * Builds synchronized GameScorebooks metadata so inverted or dual-team scorebook uploads
+ * update the exact team(s) that received digitized data from Pendiente -> Subido.
+ */
+export function buildSyncedScorebooks(params: {
+  existingScorebooks?: GameScorebooks | null;
+  actualKeys: SheetKeyType[];
+  requestedKey: SheetKeyType;
+  wasInverted: boolean;
+  fileMeta: {
+    fileName: string;
+    fileType: string;
+    uploadedAt: string;
+    uploadedBy: string;
+  };
+  awayTeamName: string;
+  homeTeamName: string;
+  mergedBoxScore?: GameBoxScoreData | null;
+}): GameScorebooks {
+  const {
+    existingScorebooks,
+    actualKeys,
+    requestedKey,
+    wasInverted,
+    fileMeta,
+    awayTeamName,
+    homeTeamName,
+    mergedBoxScore,
+  } = params;
+
+  const synced: Record<string, any> = sanitizeScorebooksForMainDoc(existingScorebooks);
+
+  // If the upload was inverted and the requested slot previously held a mislabeled sheet with 0 stats, clear it
+  if (wasInverted && synced[requestedKey]) {
+    const isBattingReq = requestedKey === 'awayBatting' || requestedKey === 'homeBatting';
+    if (isBattingReq) {
+      const reqTeamType = requestedKey === 'awayBatting' ? 'away' : 'home';
+      const reqTeamBox = mergedBoxScore?.teams?.find(t => t.teamType === reqTeamType);
+      if (countActiveBattersInTeam(reqTeamBox) === 0) {
+        delete synced[requestedKey];
+      }
+    } else {
+      delete synced[requestedKey];
+    }
+  }
+
+  for (const key of actualKeys) {
+    const isHomeKey = key === 'homeBatting' || key === 'homePitching';
+    const cat = key.includes('Pitching') ? 'pitching' : 'batting';
+    synced[key] = sanitizeScorebookSheetForMainDoc({
+      hasFile: true,
+      fileName: fileMeta.fileName,
+      fileType: fileMeta.fileType,
+      uploadedAt: fileMeta.uploadedAt,
+      uploadedBy: fileMeta.uploadedBy,
+      category: cat,
+      teamType: isHomeKey ? 'home' : 'away',
+      teamName: isHomeKey ? homeTeamName : awayTeamName,
+    });
+  }
+
+  // Also ensure any team that has active digitized batters in mergedBoxScore is marked Subido
+  if (mergedBoxScore?.teams) {
+    const awayBox = mergedBoxScore.teams.find(t => t.teamType === 'away');
+    const homeBox = mergedBoxScore.teams.find(t => t.teamType === 'home');
+    if (countActiveBattersInTeam(awayBox) > 0 && !synced.awayBatting) {
+      synced.awayBatting = sanitizeScorebookSheetForMainDoc({
+        hasFile: true,
+        fileName: fileMeta.fileName,
+        fileType: fileMeta.fileType,
+        uploadedAt: fileMeta.uploadedAt,
+        uploadedBy: fileMeta.uploadedBy,
+        category: 'batting',
+        teamType: 'away',
+        teamName: awayTeamName,
+      });
+    }
+    if (countActiveBattersInTeam(homeBox) > 0 && !synced.homeBatting) {
+      synced.homeBatting = sanitizeScorebookSheetForMainDoc({
+        hasFile: true,
+        fileName: fileMeta.fileName,
+        fileType: fileMeta.fileType,
+        uploadedAt: fileMeta.uploadedAt,
+        uploadedBy: fileMeta.uploadedBy,
+        category: 'batting',
+        teamType: 'home',
+        teamName: homeTeamName,
+      });
+    }
+  }
+
+  return synced as GameScorebooks;
+}
+
+/**
+ * Determines whether a specific scorebook sheet should be shown as "Subido" (true) or "Pendiente" (false).
+ * Handles inverted uploads (where a file was uploaded under Visitante, but stats belong to Local or vice versa)
+ * and dual-team files (where one file populated both teams' active Box Score stats).
+ */
+export function isSheetUploaded(game: Game | null | undefined, sheetKey: SheetKeyType): boolean {
+  if (!game) return false;
+  const sb = game.scorebooks || {};
+
+  const awayB = game.boxScore?.teams?.find(t => t.teamType === 'away');
+  const homeB = game.boxScore?.teams?.find(t => t.teamType === 'home');
+  const awayActive = countActiveBattersInTeam(awayB);
+  const homeActive = countActiveBattersInTeam(homeB);
+
+  const awayP = game.pitchingBoxScore?.teams?.find(t => t.teamType === 'away');
+  const homeP = game.pitchingBoxScore?.teams?.find(t => t.teamType === 'home');
+  const awayPitchActive = countActivePitchersInTeam(awayP);
+  const homePitchActive = countActivePitchersInTeam(homeP);
+
+  const hasSheetRecord = (k: SheetKeyType) => Boolean(sb[k]?.hasFile || sb[k]?.fileUrl || sb[k]?.thumbnailUrl || sb[k]?.fileName);
+
+  if (sheetKey === 'awayBatting') {
+    if (awayActive > 0) return true;
+    if (hasSheetRecord('awayBatting')) {
+      // If ONLY awayBatting has a file record, away has 0 active stats, and home has active stats without a homeBatting record -> inverted!
+      if (!hasSheetRecord('homeBatting') && homeActive > 0) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  if (sheetKey === 'homeBatting') {
+    if (homeActive > 0) return true;
+    if (hasSheetRecord('homeBatting')) {
+      if (!hasSheetRecord('awayBatting') && awayActive > 0) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  if (sheetKey === 'awayPitching') {
+    if (hasSheetRecord('awayPitching')) {
+      if (!hasSheetRecord('homePitching') && awayPitchActive === 0 && homePitchActive > 0) {
+        return false;
+      }
+      return true;
+    }
+    if (hasSheetRecord('homePitching') && homePitchActive === 0 && awayPitchActive > 0) {
+      return true;
+    }
+    return false;
+  }
+
+  if (sheetKey === 'homePitching') {
+    if (hasSheetRecord('homePitching')) {
+      if (!hasSheetRecord('awayPitching') && homePitchActive === 0 && awayPitchActive > 0) {
+        return false;
+      }
+      return true;
+    }
+    if (hasSheetRecord('awayPitching') && awayPitchActive === 0 && homePitchActive > 0) {
+      return true;
+    }
+    return false;
+  }
+
+  return hasSheetRecord(sheetKey);
+}
+
 /**
  * Counts how many of the 4 scorebook sheets are uploaded for a game
  */
 export function getUploadedSheetsCount(game?: Game | null): number {
   if (!game) return 0;
+  const keys: SheetKeyType[] = ['awayBatting', 'homeBatting', 'awayPitching', 'homePitching'];
+  const smartCount = keys.filter(k => isSheetUploaded(game, k)).length;
+  if (smartCount > 0) return smartCount;
   if (!game.scorebooks) {
     return (game.bookImageUrl || game.bookUploadedAt) ? 1 : 0;
   }
@@ -966,6 +1464,14 @@ export function hasUploadedBooks(game?: Game | null): boolean {
   if (!game) return false;
   if (game.bookImageUrl && game.bookImageUrl.trim() !== '') return true;
   if (game.bookUploadedAt) return true;
+  if (
+    isSheetUploaded(game, 'awayBatting') ||
+    isSheetUploaded(game, 'homeBatting') ||
+    isSheetUploaded(game, 'awayPitching') ||
+    isSheetUploaded(game, 'homePitching')
+  ) {
+    return true;
+  }
   if (!game.scorebooks) return false;
   return Boolean(
     game.scorebooks.awayBatting?.hasFile ||
@@ -995,7 +1501,8 @@ export function hasUploadedBooks(game?: Game | null): boolean {
 export function mergeBoxScores(
   existingBoxScore?: GameBoxScoreData | null,
   newBoxScore?: GameBoxScoreData | null,
-  targetTeamType?: 'away' | 'home'
+  targetTeamType?: 'away' | 'home',
+  lockedTeams?: { away?: boolean; home?: boolean }
 ): GameBoxScoreData {
   if (!existingBoxScore || !existingBoxScore.teams || existingBoxScore.teams.length === 0) {
     return newBoxScore || { teams: [] };
@@ -1009,36 +1516,54 @@ export function mergeBoxScores(
   const newAway = newBoxScore.teams.find(t => t.teamType === 'away');
   const newHome = newBoxScore.teams.find(t => t.teamType === 'home');
 
-  const countActive = (t?: TeamBoxScore) =>
-    (t?.batters || []).filter(
-      b => b.battingLine !== 'No jugó' && b.order !== 0 && (b.ab > 0 || b.h > 0 || b.bb > 0 || b.battingLine.includes('x') || b.battingLine.includes('-'))
-    ).length;
+  const isAwayLocked = Boolean(existingAway?.locked || lockedTeams?.away);
+  const isHomeLocked = Boolean(existingHome?.locked || lockedTeams?.home);
 
-  let mergedAway = newAway;
-  let mergedHome = newHome;
+  const countActive = (t?: TeamBoxScore) => countActiveBattersInTeam(t);
+
+  let mergedAway = newAway || existingAway;
+  let mergedHome = newHome || existingHome;
 
   if (targetTeamType === 'home') {
     // We explicitly uploaded/analyzed the Home team sheet!
-    // Keep existing Away team if it had active batters or uploaded data:
-    if (existingAway && countActive(existingAway) > 0) {
+    if (existingAway && (countActive(existingAway) > 0 || existingAway.batters.length > 0)) {
       mergedAway = existingAway;
     }
-  } else if (targetTeamType === 'away') {
-    // We explicitly uploaded/analyzed the Away team sheet!
-    // Keep existing Home team if it had active batters or uploaded data:
-    if (existingHome && countActive(existingHome) > 0) {
-      mergedHome = existingHome;
-    }
-  } else {
-    // Target team type not explicitly given:
-    // If newAway has no active batters but existingAway does, keep existingAway:
-    if (existingAway && countActive(existingAway) > 0 && countActive(newAway) === 0) {
-      mergedAway = existingAway;
-    }
-    // If newHome has no active batters but existingHome does, keep existingHome:
     if (existingHome && countActive(existingHome) > 0 && countActive(newHome) === 0) {
       mergedHome = existingHome;
     }
+  } else if (targetTeamType === 'away') {
+    // We explicitly uploaded/analyzed the Away team sheet!
+    if (existingHome && (countActive(existingHome) > 0 || existingHome.batters.length > 0)) {
+      mergedHome = existingHome;
+    }
+    if (existingAway && countActive(existingAway) > 0 && countActive(newAway) === 0) {
+      mergedAway = existingAway;
+    }
+  } else {
+    // Target team type not explicitly given:
+    if (
+      existingAway &&
+      countActive(existingAway) > 0 &&
+      (countActive(newAway) === 0 || (countActive(existingAway) >= 4 && countActive(newAway) <= 2))
+    ) {
+      mergedAway = existingAway;
+    }
+    if (
+      existingHome &&
+      countActive(existingHome) > 0 &&
+      (countActive(newHome) === 0 || (countActive(existingHome) >= 4 && countActive(newHome) <= 2))
+    ) {
+      mergedHome = existingHome;
+    }
+  }
+
+  // ABSOLUTE LOCK GUARANTEE: Locked teams are NEVER overwritten, modified, or cleared!
+  if (isAwayLocked && existingAway) {
+    mergedAway = existingAway;
+  }
+  if (isHomeLocked && existingHome) {
+    mergedHome = existingHome;
   }
 
   const mergedTeams: TeamBoxScore[] = [];
@@ -1072,7 +1597,8 @@ export function mergeBoxScores(
 export function mergePitchingBoxScores(
   existingPitching?: GamePitchingData | null,
   newPitching?: GamePitchingData | null,
-  targetTeamType?: 'away' | 'home'
+  targetTeamType?: 'away' | 'home',
+  lockedTeams?: { away?: boolean; home?: boolean }
 ): GamePitchingData {
   if (!existingPitching || !existingPitching.teams || existingPitching.teams.length === 0) {
     return newPitching || { teams: [] };
@@ -1086,20 +1612,28 @@ export function mergePitchingBoxScores(
   const newAway = newPitching.teams.find(t => t.teamType === 'away');
   const newHome = newPitching.teams.find(t => t.teamType === 'home');
 
-  const countPitchers = (t?: TeamPitchingBoxScore) =>
-    (t?.pitchers || []).filter(p => (p.pitches || 0) > 0 || (p.ip && p.ip !== '0.0')).length;
+  const isAwayLocked = Boolean(existingAway?.locked || lockedTeams?.away);
+  const isHomeLocked = Boolean(existingHome?.locked || lockedTeams?.home);
 
-  let mergedAway = newAway;
-  let mergedHome = newHome;
+  const countPitchers = (t?: TeamPitchingBoxScore) => countActivePitchersInTeam(t);
+
+  let mergedAway = newAway || existingAway;
+  let mergedHome = newHome || existingHome;
 
   if (targetTeamType === 'home') {
-    if (existingAway && countPitchers(existingAway) > 0) mergedAway = existingAway;
+    if (existingAway && (countPitchers(existingAway) > 0 || existingAway.pitchers.length > 0)) mergedAway = existingAway;
+    if (existingHome && countPitchers(existingHome) > 0 && countPitchers(newHome) === 0) mergedHome = existingHome;
   } else if (targetTeamType === 'away') {
-    if (existingHome && countPitchers(existingHome) > 0) mergedHome = existingHome;
+    if (existingHome && (countPitchers(existingHome) > 0 || existingHome.pitchers.length > 0)) mergedHome = existingHome;
+    if (existingAway && countPitchers(existingAway) > 0 && countPitchers(newAway) === 0) mergedAway = existingAway;
   } else {
     if (existingAway && countPitchers(existingAway) > 0 && countPitchers(newAway) === 0) mergedAway = existingAway;
     if (existingHome && countPitchers(existingHome) > 0 && countPitchers(newHome) === 0) mergedHome = existingHome;
   }
+
+  // ABSOLUTE LOCK GUARANTEE
+  if (isAwayLocked && existingAway) mergedAway = existingAway;
+  if (isHomeLocked && existingHome) mergedHome = existingHome;
 
   const mergedTeams: TeamPitchingBoxScore[] = [];
   if (mergedAway) mergedTeams.push(mergedAway);
@@ -1112,3 +1646,174 @@ export function mergePitchingBoxScores(
   };
 }
 
+export type ScorebookDetectedKind = 'image' | 'pdf' | 'excel' | 'unsupported';
+
+export function detectScorebookFileKind(file: File): ScorebookDetectedKind {
+  const name = (file.name || '').toLowerCase();
+  const type = (file.type || '').toLowerCase();
+
+  if (type === 'application/pdf' || name.endsWith('.pdf')) {
+    return 'pdf';
+  }
+  if (
+    type.includes('spreadsheet') ||
+    type.includes('excel') ||
+    type === 'text/csv' ||
+    name.endsWith('.xlsx') ||
+    name.endsWith('.xls') ||
+    name.endsWith('.csv')
+  ) {
+    return 'excel';
+  }
+  if (
+    type.startsWith('image/') ||
+    /\.(jpe?g|png|webp|gif|bmp|heic|heif|jfif|avif|tiff?)$/i.test(name)
+  ) {
+    return 'image';
+  }
+  // If browser omits both MIME type and extension on a dragged image blob, allow if non-empty
+  if (!type && !name.includes('.')) {
+    return 'image';
+  }
+  return 'unsupported';
+}
+
+/**
+ * Synchronously captures DataTransfer contents during a drop event before the browser clears it,
+ * then resolves to a File object (supporting local files, DataTransferItemList, and dragged images from web/WhatsApp).
+ */
+export async function extractDroppedScorebookFile(
+  dataTransfer: DataTransfer | null
+): Promise<{ file: File | null; error?: string }> {
+  if (!dataTransfer) return { file: null };
+
+  // 1. Standard DataTransfer.files
+  if (dataTransfer.files && dataTransfer.files.length > 0) {
+    return { file: dataTransfer.files[0] };
+  }
+
+  // 2. Fallback to DataTransferItemList (used by Chrome/macOS/Photos/some drags when files[] is empty)
+  if (dataTransfer.items && dataTransfer.items.length > 0) {
+    for (let i = 0; i < dataTransfer.items.length; i++) {
+      const item = dataTransfer.items[i];
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) return { file: f };
+      }
+    }
+  }
+
+  // 3. Synchronously capture dragged URLs / HTML <img src> before any await
+  const uriList = dataTransfer.getData('text/uri-list') || '';
+  const html = dataTransfer.getData('text/html') || '';
+  const plain = dataTransfer.getData('text/plain') || '';
+
+  let candidateUrl = '';
+  if (uriList) {
+    const firstLine = uriList
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .find(l => l && !l.startsWith('#'));
+    if (firstLine) candidateUrl = firstLine;
+  }
+  if (!candidateUrl && html) {
+    const imgMatch = html.match(/<img[^>]+src=["']([^"']+)["']/i);
+    if (imgMatch && imgMatch[1]) {
+      candidateUrl = imgMatch[1].replace(/&amp;/g, '&');
+    }
+  }
+  if (!candidateUrl && plain && /^(data:image\/|blob:|https?:\/\/)/i.test(plain.trim())) {
+    candidateUrl = plain.trim();
+  }
+
+  if (candidateUrl) {
+    try {
+      const res = await fetch(candidateUrl);
+      if (!res.ok) {
+        return {
+          file: null,
+          error: 'No se pudo cargar la imagen arrastrada desde otro sitio. Descárgala en tu dispositivo y arrástrala o usa "Explorar Archivos".',
+        };
+      }
+      const blob = await res.blob();
+      const mime = blob.type || (candidateUrl.startsWith('data:image/png') ? 'image/png' : 'image/jpeg');
+      const ext = mime.includes('png')
+        ? 'png'
+        : mime.includes('webp')
+        ? 'webp'
+        : mime.includes('pdf')
+        ? 'pdf'
+        : 'jpg';
+      const createdFile = new File([blob], `libro_arrastrado.${ext}`, { type: mime });
+      return { file: createdFile };
+    } catch {
+      return {
+        file: null,
+        error: 'El sitio de origen bloqueó el arrastre directo de esta imagen. Guárdala primero en tu computadora y vuelve a arrastrarla o usa "Explorar Archivos".',
+      };
+    }
+  }
+
+  return { file: null };
+}
+
+/**
+ * Determines whether a game's score is locked against accidental changes or automatic overwrites.
+ * - Explicit boolean `game.scoreLocked` always wins.
+ * - Otherwise, completed games or games with uploaded books are locked automatically.
+ */
+export function isScoreLocked(game?: Game | null): boolean {
+  if (!game) return false;
+  if (typeof game.scoreLocked === 'boolean') {
+    return game.scoreLocked;
+  }
+  if (game.status === 'completed' || hasUploadedBooks(game)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a specific team's Box Score (batting or pitching) has its independent lock closed.
+ */
+export function isTeamBoxScoreLocked(
+  game?: Game | null,
+  teamType: 'away' | 'home' = 'away',
+  category: 'batting' | 'pitching' = 'batting'
+): boolean {
+  if (!game) return false;
+  const lockKey = `${teamType}${category === 'batting' ? 'Batting' : 'Pitching'}` as keyof NonNullable<Game['boxScoreLocks']>;
+  const explicitFromMap = game.boxScoreLocks?.[lockKey];
+  if (typeof explicitFromMap === 'boolean') {
+    return explicitFromMap;
+  }
+  if (category === 'batting') {
+    const t = game.boxScore?.teams?.find(team => team.teamType === teamType);
+    if (typeof t?.locked === 'boolean') return t.locked;
+  } else {
+    const t = game.pitchingBoxScore?.teams?.find(team => team.teamType === teamType);
+    if (typeof t?.locked === 'boolean') return t.locked;
+  }
+  return false;
+}
+
+/**
+ * Builds an up-to-date boxScoreLocks map from Box Score and Pitching Box Score team objects.
+ */
+export function buildBoxScoreLocksMap(
+  boxScore?: GameBoxScoreData | null,
+  pitchingBoxScore?: GamePitchingData | null,
+  existingLocks?: Game['boxScoreLocks']
+): NonNullable<Game['boxScoreLocks']> {
+  const awayB = boxScore?.teams?.find(t => t.teamType === 'away');
+  const homeB = boxScore?.teams?.find(t => t.teamType === 'home');
+  const awayP = pitchingBoxScore?.teams?.find(t => t.teamType === 'away');
+  const homeP = pitchingBoxScore?.teams?.find(t => t.teamType === 'home');
+
+  return {
+    awayBatting: typeof awayB?.locked === 'boolean' ? awayB.locked : Boolean(existingLocks?.awayBatting),
+    homeBatting: typeof homeB?.locked === 'boolean' ? homeB.locked : Boolean(existingLocks?.homeBatting),
+    awayPitching: typeof awayP?.locked === 'boolean' ? awayP.locked : Boolean(existingLocks?.awayPitching),
+    homePitching: typeof homeP?.locked === 'boolean' ? homeP.locked : Boolean(existingLocks?.homePitching),
+  };
+}

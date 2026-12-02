@@ -180,6 +180,17 @@ export interface Game {
   scorebooks?: GameScorebooks;
   boxScore?: GameBoxScoreData;
   pitchingBoxScore?: GamePitchingData;
+  isPending?: boolean;
+  pendingReason?: string;
+  scoreLocked?: boolean;
+  scoreLockedAt?: string;
+  scoreLockedBy?: string;
+  boxScoreLocks?: {
+    awayBatting?: boolean;
+    homeBatting?: boolean;
+    awayPitching?: boolean;
+    homePitching?: boolean;
+  };
 }
 
 export type ScorebookCategory = 'batting' | 'pitching';
@@ -232,6 +243,9 @@ export interface TeamPitchingBoxScore {
   pitchers: PitcherBoxScore[];
   totalPitches: number;
   notes?: string;
+  locked?: boolean;
+  lockedAt?: string;
+  lockedBy?: string;
 }
 
 export interface GamePitchingData {
@@ -281,6 +295,9 @@ export interface TeamBoxScore {
     avg?: string;
   };
   notes?: string;
+  locked?: boolean;
+  lockedAt?: string;
+  lockedBy?: string;
 }
 
 export interface GameBoxScoreData {

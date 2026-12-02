@@ -3,10 +3,12 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { doc, onSnapshot, updateDoc, collection, addDoc, getDoc, increment, writeBatch, query, where } from 'firebase/firestore';
 import { Game, Play, Team, Player, BASEBALL_POSITIONS, LineupPlayer, UserProfile, GameBoxScoreData, GamePitchingData } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
-import { ChevronLeft, Plus, Minus, Trophy, History, Users, Activity, Play as PlayIcon, Circle, GripVertical, UserPlus, UserMinus, Shield, Home, BookOpen, Upload, Eye, X, Download, FileCheck, Loader2, Table as TableIcon, AlertCircle, Trash2 } from 'lucide-react';
+import { ChevronLeft, Plus, Minus, Trophy, History, Users, Activity, Play as PlayIcon, Circle, GripVertical, UserPlus, UserMinus, Shield, Home, BookOpen, Upload, Eye, X, Download, FileCheck, Loader2, Table as TableIcon, AlertCircle, Trash2, Lock, Unlock } from 'lucide-react';
 import ScorebookModal from './ScorebookModal';
+import ScoreChangeConfirmModal from './ScoreChangeConfirmModal';
+import BoxScoreLockConfirmModal from './BoxScoreLockConfirmModal';
 import TeamLogo from './TeamLogo';
-import { cleanFirestoreData, hasUploadedBooks, getUploadedSheetsCount, reconcileBoxScore, reconcilePitchingBoxScore, mergeBoxScores, mergePitchingBoxScores, processScorebookFile, saveScorebookFile, deleteGameScorebookFiles, sanitizeScorebooksForMainDoc } from '../utils/scorebookUtils';
+import { cleanFirestoreData, hasUploadedBooks, getUploadedSheetsCount, reconcileBoxScore, reconcilePitchingBoxScore, mergeBoxScores, mergePitchingBoxScores, processScorebookFile, saveScorebookFile, deleteGameScorebookFiles, sanitizeScorebooksForMainDoc, resolveUploadedSheetTargets, buildSyncedScorebooks, SheetKeyType, isScoreLocked, isTeamBoxScoreLocked, buildBoxScoreLocksMap } from '../utils/scorebookUtils';
 import { parseApiResponse } from '../utils/apiHelper';
 import {
   DndContext,
@@ -64,6 +66,21 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
   const [uploadCategory, setUploadCategory] = useState<'batting' | 'pitching'>('batting');
   const [showBookModal, setShowBookModal] = useState(false);
   const bookFileInputRef = React.useRef<HTMLInputElement>(null);
+  const [pendingScoreConfirm, setPendingScoreConfirm] = useState<{
+    mode: 'change' | 'unlock';
+    proposedAway: number;
+    proposedHome: number;
+    reason?: string;
+    onConfirmed?: (finalAway: number, finalHome: number) => Promise<void> | void;
+  } | null>(null);
+  const [pendingBoxScoreLockConfirm, setPendingBoxScoreLockConfirm] = useState<{
+    teamName: string;
+    teamType: 'away' | 'home';
+    categoryLabel: string;
+    lockedBy?: string;
+    onConfirmed: () => Promise<void>;
+  } | null>(null);
+  const [confirmingBoxScoreLock, setConfirmingBoxScoreLock] = useState(false);
 
   const isJefe = userProfile?.role === 'jefe_categoria' || userProfile?.role === 'admin';
 
@@ -118,34 +135,10 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
         });
         const result = await parseApiResponse(response, 'Error al analizar el libro de anotación.');
 
-        const sheetKey = isPitch ? 'awayPitching' : 'awayBatting';
-
-        // 1. Save full file in dedicated scorebook_files subcollection (each file gets its own 1MB quota)
-        await saveScorebookFile(game.id, sheetKey, {
-          fileUrl: processed.dataUrl,
-          thumbnailUrl: processed.thumbnailUrl,
-          fileName: file.name,
-          fileType: processed.fileType || 'image',
-          uploadedAt: nowIso,
-          uploadedBy: uploaderName,
-          category,
-          teamType: 'away',
-          teamName: game.awayTeamName,
-        });
-
-        const sheetRecord = {
-          hasFile: true,
-          fileName: file.name,
-          fileType: processed.fileType || 'image',
-          uploadedAt: nowIso,
-          uploadedBy: uploaderName,
-          category: category,
-          teamType: 'away' as const,
-          teamName: game.awayTeamName,
-        };
-
-        const cleanScorebooks: Record<string, any> = sanitizeScorebooksForMainDoc(game.scorebooks);
-        cleanScorebooks[sheetKey] = sheetRecord;
+        const requestedSheetKey: SheetKeyType = isPitch ? 'awayPitching' : 'awayBatting';
+        let actualSheetKeys: SheetKeyType[] = [requestedSheetKey];
+        let wasInverted = false;
+        let mergedBoxScoreForSync: GameBoxScoreData | undefined = undefined;
 
         const updatePayload: Record<string, any> = {
           bookImageUrl: '', // Keep empty in main doc to prevent 1MB limit overflow
@@ -153,60 +146,231 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
           bookUploadedBy: uploaderName,
           bookFileName: file.name,
           bookFileType: processed.fileType || 'image',
-          scorebooks: cleanFirestoreData(cleanScorebooks),
         };
 
-        if (result.success && result.data) {
-          if (isPitch) {
-            let reconciledPitch = reconcilePitchingBoxScore(
-              result.data,
-              game.homeTeamName,
-              game.awayTeamName,
-              homeRoster,
-              awayRoster
-            );
-            reconciledPitch = mergePitchingBoxScores(game.pitchingBoxScore, reconciledPitch);
-            updatePayload.pitchingBoxScore = reconciledPitch;
-          } else {
-            let reconciledBox = reconcileBoxScore(
-              result.data,
-              game.homeTeamName,
-              game.awayTeamName,
-              homeRoster,
-              awayRoster
-            );
-            reconciledBox = mergeBoxScores(game.boxScore, reconciledBox);
-            updatePayload.boxScore = reconciledBox;
+        const battingLocks = {
+          away: isTeamBoxScoreLocked(game, 'away', 'batting'),
+          home: isTeamBoxScoreLocked(game, 'home', 'batting'),
+        };
+        const pitchingLocks = {
+          away: isTeamBoxScoreLocked(game, 'away', 'pitching'),
+          home: isTeamBoxScoreLocked(game, 'home', 'pitching'),
+        };
 
-            // Also save pitch counts from batting sheet if present
-            if (Array.isArray(result.data?.pitchers) && result.data.pitchers.length > 0) {
-              const battingPitchingData: GamePitchingData = {
-                teams: [
-                  {
-                    teamName: game.awayTeamName,
-                    teamType: 'away',
-                    pitchers: result.data.pitchers.filter((p: any) => p.teamType === 'away' || !p.teamType),
-                    totalPitches: result.data.pitchers.filter((p: any) => p.teamType === 'away' || !p.teamType).reduce((acc: number, p: any) => acc + (p.pitches || 0), 0)
-                  },
-                  {
-                    teamName: game.homeTeamName,
-                    teamType: 'home',
-                    pitchers: result.data.pitchers.filter((p: any) => p.teamType === 'home'),
-                    totalPitches: result.data.pitchers.filter((p: any) => p.teamType === 'home').reduce((acc: number, p: any) => acc + (p.pitches || 0), 0)
-                  }
-                ],
-                detectedAt: nowIso,
-                detectedBy: uploaderName,
-              };
-              updatePayload.pitchingBoxScore = reconcilePitchingBoxScore(
-                battingPitchingData,
+        const runSaveFlow = async (allowUnlockTargets: boolean) => {
+          const innerPayload: Record<string, any> = { ...updatePayload };
+          let innerSheetKeys: SheetKeyType[] = [requestedSheetKey];
+          let innerInverted = false;
+          let innerMergedBox: GameBoxScoreData | undefined = undefined;
+
+          if (result.success && result.data) {
+            if (isPitch) {
+              const reconciledPitch = reconcilePitchingBoxScore(
+                result.data,
                 game.homeTeamName,
                 game.awayTeamName,
                 homeRoster,
                 awayRoster
               );
+              const effectivePitchLocks = allowUnlockTargets ? { away: false, home: false } : pitchingLocks;
+              const basePitch = allowUnlockTargets && game.pitchingBoxScore?.teams
+                ? { ...game.pitchingBoxScore, teams: game.pitchingBoxScore.teams.map(t => ({ ...t, locked: false })) }
+                : game.pitchingBoxScore;
+
+              const resolvedTargets = resolveUploadedSheetTargets({
+                category: 'pitching',
+                requestedTeam: 'away',
+                extractedPitching: reconciledPitch,
+                existingPitching: basePitch,
+                lockedTeams: effectivePitchLocks,
+              });
+
+              const targetTeamsList: ('away' | 'home')[] = resolvedTargets.mergeTargetTeam
+                ? [resolvedTargets.mergeTargetTeam]
+                : ['away', 'home'];
+              if (!allowUnlockTargets && targetTeamsList.every(t => pitchingLocks[t])) {
+                const primaryTeam = targetTeamsList[0];
+                const lockedTeamObj = game.pitchingBoxScore?.teams?.find(t => t.teamType === primaryTeam);
+                setPendingBoxScoreLockConfirm({
+                  teamName: lockedTeamObj?.teamName || (primaryTeam === 'home' ? game.homeTeamName : game.awayTeamName),
+                  teamType: primaryTeam,
+                  categoryLabel: 'Lanzamientos / Pitcheo',
+                  lockedBy: lockedTeamObj?.lockedBy,
+                  onConfirmed: async () => {
+                    await runSaveFlow(true);
+                  },
+                });
+                return;
+              }
+
+              innerSheetKeys = resolvedTargets.actualKeys;
+              innerInverted = resolvedTargets.wasInverted;
+              innerPayload.pitchingBoxScore = mergePitchingBoxScores(
+                basePitch,
+                reconciledPitch,
+                resolvedTargets.mergeTargetTeam,
+                effectivePitchLocks
+              );
+            } else {
+              const reconciledBox = reconcileBoxScore(
+                result.data,
+                game.homeTeamName,
+                game.awayTeamName,
+                homeRoster,
+                awayRoster
+              );
+              const resolvedTargetsInitial = resolveUploadedSheetTargets({
+                category: 'batting',
+                requestedTeam: 'away',
+                extractedBoxScore: reconciledBox,
+                existingBoxScore: game.boxScore,
+                lockedTeams: battingLocks,
+              });
+
+              const targetTeamsList: ('away' | 'home')[] = resolvedTargetsInitial.mergeTargetTeam
+                ? [resolvedTargetsInitial.mergeTargetTeam]
+                : ['away', 'home'];
+              if (!allowUnlockTargets && targetTeamsList.every(t => battingLocks[t])) {
+                const primaryTeam = targetTeamsList[0];
+                const lockedTeamObj = game.boxScore?.teams?.find(t => t.teamType === primaryTeam);
+                setPendingBoxScoreLockConfirm({
+                  teamName: lockedTeamObj?.teamName || (primaryTeam === 'home' ? game.homeTeamName : game.awayTeamName),
+                  teamType: primaryTeam,
+                  categoryLabel: 'Box Score Bateo',
+                  lockedBy: lockedTeamObj?.lockedBy,
+                  onConfirmed: async () => {
+                    await runSaveFlow(true);
+                  },
+                });
+                return;
+              }
+
+              const effectiveBatLocks = allowUnlockTargets
+                ? {
+                    away: resolvedTargetsInitial.mergeTargetTeam === 'away' ? false : battingLocks.away,
+                    home: resolvedTargetsInitial.mergeTargetTeam === 'home' ? false : battingLocks.home,
+                  }
+                : battingLocks;
+              const baseBox =
+                allowUnlockTargets && game.boxScore?.teams
+                  ? {
+                      ...game.boxScore,
+                      teams: game.boxScore.teams.map(t =>
+                        (!resolvedTargetsInitial.mergeTargetTeam || t.teamType === resolvedTargetsInitial.mergeTargetTeam)
+                          ? { ...t, locked: false }
+                          : t
+                      ),
+                    }
+                  : game.boxScore;
+
+              const resolvedTargets = resolveUploadedSheetTargets({
+                category: 'batting',
+                requestedTeam: 'away',
+                extractedBoxScore: reconciledBox,
+                existingBoxScore: baseBox,
+                lockedTeams: effectiveBatLocks,
+              });
+              innerSheetKeys = resolvedTargets.actualKeys;
+              innerInverted = resolvedTargets.wasInverted;
+              innerMergedBox = mergeBoxScores(
+                baseBox,
+                reconciledBox,
+                resolvedTargets.mergeTargetTeam,
+                effectiveBatLocks
+              );
+              innerPayload.boxScore = innerMergedBox;
+
+              // Also save pitch counts from batting sheet if present (respecting pitching locks)
+              if (Array.isArray(result.data?.pitchers) && result.data.pitchers.length > 0) {
+                const battingPitchingData: GamePitchingData = {
+                  teams: [
+                    {
+                      teamName: game.awayTeamName,
+                      teamType: 'away',
+                      pitchers: result.data.pitchers.filter((p: any) => p.teamType === 'away' || !p.teamType),
+                      totalPitches: result.data.pitchers.filter((p: any) => p.teamType === 'away' || !p.teamType).reduce((acc: number, p: any) => acc + (p.pitches || 0), 0)
+                    },
+                    {
+                      teamName: game.homeTeamName,
+                      teamType: 'home',
+                      pitchers: result.data.pitchers.filter((p: any) => p.teamType === 'home'),
+                      totalPitches: result.data.pitchers.filter((p: any) => p.teamType === 'home').reduce((acc: number, p: any) => acc + (p.pitches || 0), 0)
+                    }
+                  ],
+                  detectedAt: nowIso,
+                  detectedBy: uploaderName,
+                };
+                const reconciledFromBatting = reconcilePitchingBoxScore(
+                  battingPitchingData,
+                  game.homeTeamName,
+                  game.awayTeamName,
+                  homeRoster,
+                  awayRoster
+                );
+                innerPayload.pitchingBoxScore = mergePitchingBoxScores(
+                  game.pitchingBoxScore,
+                  reconciledFromBatting,
+                  resolvedTargets.mergeTargetTeam,
+                  pitchingLocks
+                );
+              }
             }
           }
+
+          // Save full file in dedicated scorebook_files subcollection for the ACTUAL resolved sheet(s)
+          for (const actualKey of innerSheetKeys) {
+            const actualTeamType = actualKey.startsWith('home') ? 'home' : 'away';
+            const actualTeamName = actualTeamType === 'home' ? game.homeTeamName : game.awayTeamName;
+            await saveScorebookFile(game.id, actualKey, {
+              fileUrl: processed.dataUrl,
+              thumbnailUrl: processed.thumbnailUrl,
+              fileName: file.name,
+              fileType: processed.fileType || 'image',
+              uploadedAt: nowIso,
+              uploadedBy: uploaderName,
+              category,
+              teamType: actualTeamType,
+              teamName: actualTeamName,
+            });
+          }
+
+          innerPayload.scorebooks = cleanFirestoreData(
+            buildSyncedScorebooks({
+              existingScorebooks: game.scorebooks,
+              actualKeys: innerSheetKeys,
+              requestedKey: requestedSheetKey,
+              wasInverted: innerInverted,
+              fileMeta: {
+                fileName: file.name,
+                fileType: processed.fileType || 'image',
+                uploadedAt: nowIso,
+                uploadedBy: uploaderName,
+              },
+              awayTeamName: game.awayTeamName,
+              homeTeamName: game.homeTeamName,
+              mergedBoxScore: innerMergedBox,
+            })
+          );
+          innerPayload.boxScoreLocks = cleanFirestoreData(
+            buildBoxScoreLocksMap(
+              innerMergedBox || game.boxScore,
+              innerPayload.pitchingBoxScore || game.pitchingBoxScore,
+              game.boxScoreLocks
+            )
+          );
+
+          Object.assign(updatePayload, innerPayload);
+        };
+
+        await runSaveFlow(false);
+        if (!updatePayload.scorebooks) {
+          return;
+        }
+
+        let extractedProposedScore: { away: number; home: number } | null = null;
+        const alreadyLocked = isScoreLocked(game);
+
+        if (result.success && result.data) {
 
           // 1. EXTRACT AND SET FINAL SCORE ON THE GAME
           const extScore = result.data?.finalScore;
@@ -217,19 +381,29 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
             extScore.awayScore >= 0 &&
             extScore.homeScore >= 0
           ) {
-            updatePayload.score = {
+            extractedProposedScore = {
               away: extScore.awayScore,
               home: extScore.homeScore,
             };
-            updatePayload.status = 'completed';
           } else if (!isPitch && updatePayload.boxScore?.teams) {
             const awayT = updatePayload.boxScore.teams.find((t: any) => t.teamType === 'away');
             const homeT = updatePayload.boxScore.teams.find((t: any) => t.teamType === 'home');
             if (awayT && homeT && (awayT.totals?.r > 0 || homeT.totals?.r > 0)) {
-              updatePayload.score = {
+              extractedProposedScore = {
                 away: awayT.totals?.r || 0,
                 home: homeT.totals?.r || 0,
               };
+            }
+          }
+
+          if (extractedProposedScore) {
+            if (!alreadyLocked) {
+              updatePayload.score = extractedProposedScore;
+              updatePayload.status = 'completed';
+              updatePayload.scoreLocked = true;
+              updatePayload.scoreLockedAt = nowIso;
+              updatePayload.scoreLockedBy = uploaderName;
+            } else {
               updatePayload.status = 'completed';
             }
           }
@@ -264,7 +438,30 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
         }
 
         await updateDoc(doc(db, 'games', game.id), cleanFirestoreData(updatePayload));
-        setShowBookModal(true);
+        if (
+          alreadyLocked &&
+          extractedProposedScore &&
+          (extractedProposedScore.away !== (game.score?.away ?? 0) ||
+            extractedProposedScore.home !== (game.score?.home ?? 0))
+        ) {
+          const propA = extractedProposedScore.away;
+          const propH = extractedProposedScore.home;
+          setPendingScoreConfirm({
+            mode: 'change',
+            proposedAway: propA,
+            proposedHome: propH,
+            reason: `El marcador actual está bloqueado (${game.score?.away ?? 0} - ${game.score?.home ?? 0}), pero el libro subido indica ${propA} - ${propH}. ¿Deseas cambiar el score?`,
+            onConfirmed: async (a, h) => {
+              await updateGame({
+                score: { away: a, home: h },
+                scoreLocked: true,
+                scoreLockedAt: new Date().toISOString(),
+              });
+            },
+          });
+        } else {
+          setShowBookModal(true);
+        }
       } catch (aiErr) {
         console.warn('AI analysis in background:', aiErr);
         await saveScorebookFile(game.id, 'default', {
@@ -444,8 +641,13 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
       runsAllowed: increment(game.score.home)
     });
 
-    // Update Game Status
-    batch.update(gameRef, { status: 'completed' });
+    // Update Game Status and automatically lock final score
+    batch.update(gameRef, {
+      status: 'completed',
+      scoreLocked: true,
+      scoreLockedAt: new Date().toISOString(),
+      scoreLockedBy: userProfile?.displayName || userProfile?.email || 'Anotador',
+    });
 
     try {
       await batch.commit();
@@ -631,9 +833,55 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
 
   const handleScoreChange = (team: 'home' | 'away', delta: number) => {
     if (!game) return;
-    const newScore = { ...game.score, [team]: Math.max(0, game.score[team] + delta) };
+    const nextVal = Math.max(0, (game.score?.[team] ?? 0) + delta);
+    const newScore = {
+      away: team === 'away' ? nextVal : (game.score?.away ?? 0),
+      home: team === 'home' ? nextVal : (game.score?.home ?? 0),
+    };
+    if (newScore.away === (game.score?.away ?? 0) && newScore.home === (game.score?.home ?? 0)) {
+      return;
+    }
+
+    if (isScoreLocked(game)) {
+      setPendingScoreConfirm({
+        mode: 'change',
+        proposedAway: newScore.away,
+        proposedHome: newScore.home,
+        onConfirmed: async (finalAway, finalHome) => {
+          await updateGame({
+            score: { away: finalAway, home: finalHome },
+            scoreLocked: true,
+            scoreLockedAt: new Date().toISOString(),
+            scoreLockedBy: userProfile?.displayName || userProfile?.email || 'Usuario',
+          });
+          addPlay(`${team === 'home' ? game.homeTeamName : game.awayTeamName} marcador ajustado a ${finalAway}-${finalHome}`, 'score');
+        },
+      });
+      return;
+    }
+
     updateGame({ score: newScore });
     addPlay(`${team === 'home' ? game.homeTeamName : game.awayTeamName} anotó!`, 'score');
+  };
+
+  const handleToggleScoreLock = () => {
+    if (!game || userRole === 'viewer') return;
+    if (isScoreLocked(game)) {
+      setPendingScoreConfirm({
+        mode: 'unlock',
+        proposedAway: game.score?.away ?? 0,
+        proposedHome: game.score?.home ?? 0,
+        onConfirmed: async () => {
+          await updateGame({ scoreLocked: false });
+        },
+      });
+    } else {
+      updateGame({
+        scoreLocked: true,
+        scoreLockedAt: new Date().toISOString(),
+        scoreLockedBy: userProfile?.displayName || userProfile?.email || 'Usuario',
+      });
+    }
   };
 
   const getDefensivePlayer = (position: string) => {
@@ -687,15 +935,36 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
     if (targetBase === 'home') {
       // Runner scored!
       const battingTeam = game.isTop ? 'away' : 'home';
-      const scoreUpdate: any = {};
-      scoreUpdate[`score.${battingTeam}`] = increment(1);
-      await updateGame(scoreUpdate);
-      
-      await updateDoc(doc(db, 'players', runnerId), {
-        'stats.runs': increment(1)
-      });
-      
-      addPlay(`Carrera anotada por ${[...homeRoster, ...awayRoster].find(p => p.id === runnerId)?.name}`, 'run');
+      const applyRunScored = async () => {
+        const scoreUpdate: any = {};
+        if (Object.keys(updates).length > 0) {
+          Object.assign(scoreUpdate, updates);
+        }
+        scoreUpdate[`score.${battingTeam}`] = increment(1);
+        await updateGame(scoreUpdate);
+
+        await updateDoc(doc(db, 'players', runnerId), {
+          'stats.runs': increment(1)
+        });
+
+        addPlay(`Carrera anotada por ${[...homeRoster, ...awayRoster].find(p => p.id === runnerId)?.name}`, 'run');
+      };
+
+      if (isScoreLocked(game)) {
+        const curA = game.score?.away ?? 0;
+        const curH = game.score?.home ?? 0;
+        setPendingScoreConfirm({
+          mode: 'change',
+          proposedAway: battingTeam === 'away' ? curA + 1 : curA,
+          proposedHome: battingTeam === 'home' ? curH + 1 : curH,
+          reason: 'El marcador está bloqueado (Lock). ¿Estás seguro de anotar esta carrera y cambiar el score?',
+          onConfirmed: applyRunScored,
+        });
+        return;
+      }
+
+      await applyRunScored();
+      return;
     } else {
       updates[`runners.${targetBase}`] = runnerId;
     }
@@ -955,14 +1224,24 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
                   <button 
                     disabled={userRole === 'viewer'}
                     onClick={() => handleScoreChange('away', -1)} 
-                    className="p-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg disabled:opacity-50 transition-colors"
+                    className={`p-1.5 rounded-lg disabled:opacity-50 transition-colors cursor-pointer ${
+                      isScoreLocked(game)
+                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 hover:bg-amber-500/25'
+                        : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                    title={isScoreLocked(game) ? 'Score bloqueado — preguntará antes de cambiar' : 'Restar carrera'}
                   >
                     <Minus className="w-3 h-3" />
                   </button>
                   <button 
                     disabled={userRole === 'viewer'}
                     onClick={() => handleScoreChange('away', 1)} 
-                    className="p-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg disabled:opacity-50 shadow-lg shadow-indigo-600/20 transition-all"
+                    className={`p-1.5 text-white rounded-lg disabled:opacity-50 shadow-lg transition-all cursor-pointer ${
+                      isScoreLocked(game)
+                        ? 'bg-amber-600 hover:bg-amber-700 shadow-amber-600/20'
+                        : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-600/20'
+                    }`}
+                    title={isScoreLocked(game) ? 'Score bloqueado — preguntará antes de cambiar' : 'Sumar carrera'}
                   >
                     <Plus className="w-3 h-3" />
                   </button>
@@ -970,7 +1249,7 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
               </div>
             </div>
 
-            {/* Inning Info */}
+            {/* Inning Info + Score Lock Control */}
             <div className="text-center bg-slate-50 dark:bg-slate-950 px-8 py-4 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-inner">
               <div className="text-indigo-600 font-black text-3xl uppercase tracking-tighter leading-none mb-1">
                 {game.isTop ? 'Alta' : 'Baja'} {game.inning}
@@ -1001,6 +1280,20 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
                   </div>
                 </div>
               </div>
+              <button
+                type="button"
+                disabled={userRole === 'viewer'}
+                onClick={handleToggleScoreLock}
+                className={`mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer disabled:opacity-60 ${
+                  isScoreLocked(game)
+                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 hover:bg-amber-500/25'
+                    : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:bg-indigo-500/10 hover:text-indigo-600'
+                }`}
+                title={isScoreLocked(game) ? 'Marcador bloqueado contra cambios accidentales' : 'Bloquear marcador para que no se mueva'}
+              >
+                {isScoreLocked(game) ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                <span>{isScoreLocked(game) ? 'Score Bloqueado' : 'Bloquear Score'}</span>
+              </button>
             </div>
 
             {/* Home Team */}
@@ -1021,14 +1314,24 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
                   <button 
                     disabled={userRole === 'viewer'}
                     onClick={() => handleScoreChange('home', -1)} 
-                    className="p-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg disabled:opacity-50 transition-colors"
+                    className={`p-1.5 rounded-lg disabled:opacity-50 transition-colors cursor-pointer ${
+                      isScoreLocked(game)
+                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 hover:bg-amber-500/25'
+                        : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                    title={isScoreLocked(game) ? 'Score bloqueado — preguntará antes de cambiar' : 'Restar carrera'}
                   >
                     <Minus className="w-3 h-3" />
                   </button>
                   <button 
                     disabled={userRole === 'viewer'}
                     onClick={() => handleScoreChange('home', 1)} 
-                    className="p-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg disabled:opacity-50 shadow-lg shadow-indigo-600/20 transition-all"
+                    className={`p-1.5 text-white rounded-lg disabled:opacity-50 shadow-lg transition-all cursor-pointer ${
+                      isScoreLocked(game)
+                        ? 'bg-amber-600 hover:bg-amber-700 shadow-amber-600/20'
+                        : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-600/20'
+                    }`}
+                    title={isScoreLocked(game) ? 'Score bloqueado — preguntará antes de cambiar' : 'Sumar carrera'}
                   >
                     <Plus className="w-3 h-3" />
                   </button>
@@ -1489,6 +1792,54 @@ export default function Scorekeeper({ gameId, userRole, userProfile, onBack, ini
               await handleUploadBookInScorekeeper(file);
             }}
             isUploading={uploadingBook}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Score Lock Confirmation Modal */}
+      <AnimatePresence>
+        {pendingScoreConfirm && game && (
+          <ScoreChangeConfirmModal
+            isOpen={true}
+            mode={pendingScoreConfirm.mode}
+            awayTeamName={game.awayTeamName}
+            homeTeamName={game.homeTeamName}
+            currentAwayScore={game.score?.away ?? 0}
+            currentHomeScore={game.score?.home ?? 0}
+            proposedAwayScore={pendingScoreConfirm.proposedAway}
+            proposedHomeScore={pendingScoreConfirm.proposedHome}
+            reason={pendingScoreConfirm.reason}
+            onConfirm={async (finalAway, finalHome) => {
+              const fn = pendingScoreConfirm.onConfirmed;
+              setPendingScoreConfirm(null);
+              if (fn) await fn(finalAway, finalHome);
+            }}
+            onCancel={() => setPendingScoreConfirm(null)}
+          />
+        )}
+      </AnimatePresence>
+      {/* Per-Team Box Score Lock Confirmation Modal */}
+      <AnimatePresence>
+        {pendingBoxScoreLockConfirm && (
+          <BoxScoreLockConfirmModal
+            isOpen={true}
+            mode="overwrite_locked"
+            teamName={pendingBoxScoreLockConfirm.teamName}
+            teamSideLabel={pendingBoxScoreLockConfirm.teamType === 'home' ? 'Local' : 'Visitante'}
+            categoryLabel={pendingBoxScoreLockConfirm.categoryLabel}
+            lockedBy={pendingBoxScoreLockConfirm.lockedBy}
+            isSubmitting={confirmingBoxScoreLock}
+            onConfirm={async () => {
+              const fn = pendingBoxScoreLockConfirm.onConfirmed;
+              setPendingBoxScoreLockConfirm(null);
+              setConfirmingBoxScoreLock(true);
+              try {
+                await fn();
+              } finally {
+                setConfirmingBoxScoreLock(false);
+              }
+            }}
+            onCancel={() => setPendingBoxScoreLockConfirm(null)}
           />
         )}
       </AnimatePresence>

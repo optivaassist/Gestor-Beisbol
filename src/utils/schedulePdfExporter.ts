@@ -148,8 +148,11 @@ export async function generateSchedulePDF({
   const jornadaFilter = selectedJornada === 'Todas' || selectedJornada === 'All' ? 'All' : selectedJornada;
   const tournamentFilter = selectedTournament === 'Todos' || selectedTournament === 'All' ? 'All' : selectedTournament;
 
-  // Filter games
+  // Filter games (ALWAYS exclude games marked as "Queda Pendiente" / isPending)
   const filtered = games.filter(g => {
+    // Explicitly exclude games marked as "Queda Pendiente"
+    if (g.isPending) return false;
+
     const homeTeam = teams.find(t => t.id === g.homeTeamId);
     const awayTeam = teams.find(t => t.id === g.awayTeamId);
     const gameCat = g.category || homeTeam?.category || awayTeam?.category;
